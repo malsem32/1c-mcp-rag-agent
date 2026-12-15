@@ -20,6 +20,7 @@ import sys
 import threading
 import time
 import webbrowser
+from urllib.parse import parse_qs, urlsplit
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -585,7 +586,7 @@ def start_ingest(o: dict) -> None:
         idx.append("--full")
     if o.get("code_only", True):
         idx.append("--code-only")
-    cmds = ([] if o.get("skip_prepare") else [prep]) + [idx]
+    cmds = ([] if o.get("skip_prepare") else [prep]) + [idx, [PY, str(ROOT / "scripts" / "index_graph.py")]]
     JOB.start("ingest", cmds)
 
 
@@ -617,7 +618,8 @@ def start_reindex(o: dict) -> None:
     idx = [PY, str(ROOT / "scripts" / "index_qdrant.py")] + (["--recreate"] if mode == "replace" else [])
     if not with_help:
         idx.append("--code-only")
-    JOB.start("reindex", [prep, idx, [PY, checks, "vectors"]], ["Нарезка выгрузки", "Индексация", "Проверка векторов"])
+    JOB.start("reindex", [prep, idx, [PY, checks, "vectors"], [PY, str(ROOT / "scripts" / "index_graph.py")]],
+              ["Нарезка выгрузки", "Индексация", "Проверка векторов", "Граф связей"])
 
 
 def start_tune(o: dict) -> None:
@@ -693,12 +695,114 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802
         if not self._host_ok():
             return self._send(403, b"forbidden")
-        path = self.path.split("?")[0]
+        parsed = urlsplit(self.path)
+        path = parsed.path
         if path.startswith("/api/") and self.headers.get("X-Panel") != "1":
             return self._send(403, b"forbidden")
         try:
             if path == "/":
                 return self._send(200, (Path(__file__).parent / "index.html").read_bytes(), "text/html; charset=utf-8")
+            if path == "/graph":
+                return self._send(200, (Path(__file__).parent / "graph.html").read_bytes(), "text/html; charset=utf-8")
+            if path.startswith("/api/graph/"):
+                from config import load_config
+                from vector.graph import catalog, neighbors, overview as graph_overview, permissions, search, sections, status, metrics, cycles, cycle_detail, impact, monsters
+                from vector.graph_views import forms
+
+                cfg = load_config()
+                args = parse_qs(parsed.query)
+                if path == "/api/graph/status":
+                    return self._json(status(cfg))
+                if path == "/api/graph/overview":
+                    return self._json(graph_overview(cfg))
+                if path == "/api/graph/monsters":
+                    return self._json(monsters(cfg, (args.get("reason") or [""])[0],
+                                               int((args.get("offset") or ["0"])[0]),
+                                               int((args.get("limit") or ["50"])[0])))
+                if path == "/api/graph/attrs":
+                    from vector.graph_views import attrs_list
+                    return self._json(attrs_list(cfg, (args.get("id") or [""])[0]))
+                if path == "/api/graph/attrusage":
+                    from vector.graph_views import attr_usage
+                    return self._json(attr_usage(cfg, (args.get("id") or [""])[0], (args.get("attr") or [""])[0]))
+                if path == "/api/graph/passport":
+                    from vector.graph_views import passport
+                    return self._json(passport(cfg, (args.get("id") or [""])[0]))
+                if path == "/api/graph/lockchains":
+                    from vector.graph import lockchains
+                    return self._json(lockchains(cfg, (args.get("id") or [""])[0]))
+                if path == "/api/graph/changes":
+                    from vector.graph import changes
+                    return self._json(changes(cfg))
+                if path == "/api/graph/formrole":
+                    from vector.graph_views import form_role
+                    return self._json(form_role(cfg, (args.get("id") or [""])[0], (args.get("role") or [""])[0]))
+                if path == "/api/graph/movements":
+                    from vector.graph_views import movements
+                    return self._json(movements(cfg, (args.get("id") or [""])[0]))
+                if path == "/api/graph/events":
+                    from vector.graph import events
+                    return self._json(events(cfg, (args.get("id") or [""])[0]))
+                if path == "/api/graph/rights":
+                    from vector.graph import rights
+                    return self._json(rights(cfg, (args.get("id") or [""])[0], (args.get("q") or [""])[0],
+                                             int((args.get("offset") or ["0"])[0]), int((args.get("limit") or ["200"])[0])))
+                if path == "/api/graph/findings":
+                    from vector.graph import findings
+                    return self._json(findings(cfg, (args.get("kind") or [""])[0], int((args.get("offset") or ["0"])[0]),
+                                               int((args.get("limit") or ["50"])[0]), int((args.get("group") or ["0"])[0])))
+                if path == "/api/graph/metrics":
+                    return self._json(metrics(cfg, (args.get("id") or [""])[0]))
+                if path == "/api/graph/cycles":
+                    return self._json(cycles(cfg, int((args.get("offset") or ["0"])[0])))
+                if path == "/api/graph/cycle":
+                    return self._json(cycle_detail(cfg, int((args.get("id") or ["0"])[0])))
+                if path == "/api/graph/impact":
+                    return self._json(impact(cfg, (args.get("id") or [""])[0], int((args.get("depth") or ["3"])[0])))
+                if path == "/api/graph/forms":
+                    return self._json(forms(cfg, (args.get("id") or [""])[0], (args.get("name") or [""])[0]))
+                if path == "/api/graph/search":
+                    return self._json({"ok": True, "nodes": search(cfg, (args.get("q") or [""])[0])})
+                if path == "/api/graph/catalog":
+                    return self._json(catalog(cfg, (args.get("folder") or [""])[0],
+                                              (args.get("q") or [""])[0],
+                                              int((args.get("offset") or ["0"])[0])))
+                if path == "/api/graph/sections":
+                    return self._json(sections(cfg, (args.get("id") or [""])[0],
+                                               (args.get("section") or [""])[0],
+                                               int((args.get("offset") or ["0"])[0])))
+                if path == "/api/graph/neighbors":
+                    return self._json(neighbors(cfg, (args.get("id") or [""])[0],
+                                                direction=(args.get("direction") or ["all"])[0],
+                                                edge_kind=(args.get("kind") or [""])[0],
+                                                limit=int((args.get("limit") or ["80"])[0]),
+                                                offset=int((args.get("offset") or ["0"])[0])))
+                if path == "/api/graph/permissions":
+                    return self._json({"ok": True, "rights": permissions(cfg, (args.get("role") or [""])[0],
+                                                                        (args.get("object") or [""])[0])})
+                if path == "/api/graph/source":
+                    from vector.catalog import read_module
+
+                    source = (args.get("path") or [""])[0]
+                    line = max(1, int((args.get("line") or ["1"])[0]))
+                    count = max(1, min(int((args.get("count") or ["45"])[0]), 400))
+                    before = max(0, int((args.get("before") or ["12"])[0]))
+                    start = max(1, line - before)
+                    # точные строки берём из файла выгрузки; формы из Form.bin — из Qdrant
+                    try:
+                        code_dir = cfg.get("code_dir")
+                        f = (Path(code_dir) / source) if code_dir and source else None
+                        if f and f.is_file() and ".." not in Path(source).parts:
+                            rows = f.read_text(encoding="utf-8-sig", errors="replace").replace("\r\n", "\n").split("\n")
+                            chunk = rows[start - 1:start - 1 + count]
+                            return self._json({"ok": True, "path": source, "from_file": True, "total": len(rows),
+                                               "lines": [{"line": start + i, "text": t} for i, t in enumerate(chunk)]})
+                    except OSError:
+                        pass
+                    r = read_module(source, start_line=start, max_lines=count, cfg=cfg)
+                    if isinstance(r, dict):
+                        r["from_file"] = False
+                    return self._json(r)
             if path == "/api/state":
                 return self._json(get_state())
             if path == "/api/log":
@@ -745,6 +849,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"ok": True, "token": token, "mcp_restarted": restarted, "mcp_error": mcp_error})
             if self.path == "/api/ingest":
                 start_ingest(data)
+                return self._json({"ok": True})
+            if self.path == "/api/graph/build":
+                JOB.start("graph", [[PY, str(ROOT / "scripts" / "index_graph.py")]], ["Построение графа связей"])
                 return self._json({"ok": True})
             if self.path == "/api/reindex":
                 start_reindex(data)

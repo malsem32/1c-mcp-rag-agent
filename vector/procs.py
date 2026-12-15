@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import re
+import zlib
 import uuid
 from pathlib import Path
 from typing import Any, Iterator
@@ -27,6 +28,62 @@ _DECL = re.compile(
 )
 _CALL = re.compile(r"(?<![\wА-Яа-яЁё.])(?:([A-Za-zА-Яа-яЁё_][\wА-Яа-яЁё]*)\s*\.\s*)?([A-Za-zА-Яа-яЁё_][\wА-Яа-яЁё]{2,})\s*\(")
 _SKIP = {"если", "пока", "для", "новый", "возврат", "не", "и", "или", "строка", "число", "запрос", "цел", "формат"}
+_BRANCH = re.compile(r"(?i)^\s*(?:Если|ИначеЕсли|Для|Пока|Попытка|Исключение|If|ElsIf|For|While|Try|Except)\b")
+_OPEN = re.compile(r"(?i)^\s*(?:Если|Для|Пока|Попытка|If|For|While|Try)\b")
+_END_PROC = re.compile(r"(?im)^[ \t]*(?:КонецПроцедуры|КонецФункции|EndProcedure|EndFunction)\b")
+_LOOP_OPEN = re.compile(r"(?i)^\s*(?:Для|Пока|For|While)\b")
+_LOOP_CLOSE = re.compile(r"(?i)^\s*(?:КонецЦикла|EndDo)\b")
+_EXEC = re.compile(r"(?i)(?<!ФоновыеЗадания)\.\s*(?:Выполнить|ВыполнитьПакет|Execute|ExecuteBatch)\s*\(")
+_SMELL_STAR = re.compile(r"(?i)\bВЫБРАТЬ\s+(?:РАЗРЕШЕННЫЕ\s+|РАЗЛИЧНЫЕ\s+|ПЕРВЫЕ\s+\d+\s+)*\*(?!\s*(?:ПОМЕСТИТЬ\s+\S+\s+)?ИЗ\s+&)")  # не считаем выборку из временной таблицы-параметра
+_SMELL_NESTED = re.compile(r"(?i)\(\s*(?:\|\s*)?ВЫБРАТЬ\b")  # подзапрос в скобках: (ВЫБРАТЬ …)
+_SMELL_VIRT = re.compile(r"(?i)\.\s*(?:Остатки|Обороты|ОстаткиИОбороты|СрезПоследних|СрезПервых)\s*\(\s*\)")
+# --- риск блокировок (статическая эвристика, подтверждается только технологическим журналом) ---
+_TX_BEGIN = re.compile(r"(?i)\bНачатьТранзакцию\s*\(|\bBeginTransaction\s*\(")
+_TX_END = re.compile(r"(?i)\b(?:ЗафиксироватьТранзакцию|ОтменитьТранзакцию|CommitTransaction|RollbackTransaction)\s*\(")
+_LOCK_NEW = re.compile(r"(?i)\bНовый\s+БлокировкаДанных\b|\bNew\s+DataLock\b")
+_LOCK_DO = re.compile(r"(?i)\.\s*(?:Заблокировать|Lock)\s*\(")
+_LOCK_ADD = re.compile(r"(?i)\.\s*(?:Добавить|Add)\s*\(\s*\"(?:Регистр|Документ|Справочник|Константа|Перечисление|План|Register|Document|Catalog|Constant)")
+_LOCK_KEYS = re.compile(r"(?i)\.\s*(?:УстановитьЗначение|ИсточникДанных|SetValue|DataSource)\b")
+_LOCK_EXCL = re.compile(r"(?i)(?:РежимБлокировкиДанных|DataLockMode)\s*\.\s*(?:Исключительный|Exclusive)|УстановитьМонопольныйРежим\s*\(\s*(?:Истина|True)")
+# --- проблемы внутри текста запроса (эвристика по строкам запроса в коде) ---
+_Q_START = re.compile(r'(?i)"\s*(?:ВЫБРАТЬ|SELECT)\b')
+_Q_WHERE = re.compile(r"(?i)\bГДЕ\b|\bСОЕДИНЕНИЕ\b.*\bПО\b|^\s*\|?\s*ПО\b")
+_Q_RESET = re.compile(r"(?i)\b(?:СГРУППИРОВАТЬ|УПОРЯДОЧИТЬ|ИТОГИ|ВЫБРАТЬ|ОБЪЕДИНИТЬ|ИМЕЮЩИЕ)\b")
+_Q_OR = re.compile(r"(?i)\bИЛИ\b")
+_Q_LIKE = re.compile(r'(?i)\bПОДОБНО\s+"{1,2}%')
+_Q_UNION = re.compile(r"(?i)\bОБЪЕДИНИТЬ\b(?!\s+ВСЕ\b)")
+_Q_FROMLINE = re.compile(r"(?i)^\s*\|?\s*(?:ИЗ|(?:ЛЕВОЕ|ПРАВОЕ|ВНУТРЕННЕЕ|ПОЛНОЕ)?\s*СОЕДИНЕНИЕ)\b")
+_Q_DOTS = re.compile(r"\b[A-Za-zА-Яа-яЁё_]\w*(?:\.[A-Za-zА-Яа-яЁё_]\w*){3,}")
+
+
+def query_smells(body_nc: str) -> tuple[int, int, int, int]:
+    """(ИЛИ в условии, ПОДОБНО с % в начале, ОБЪЕДИНИТЬ без ВСЕ, разыменование через 2+ ссылки) по строкам запросов."""
+    in_query = where = False
+    n_or = n_like = n_union = n_dots = 0
+    for line in body_nc.splitlines():
+        if _Q_START.search(line):
+            in_query, where = True, False
+        elif in_query and not line.lstrip().startswith("|"):
+            in_query = False
+        if not in_query:
+            continue
+        if _Q_RESET.search(line):
+            where = False
+        if _Q_WHERE.search(line):
+            where = True
+        if where and _Q_OR.search(line) and not re.search(r"(?i)\bКОГДА\b", line):
+            n_or += 1
+        n_like += len(_Q_LIKE.findall(line))
+        n_union += len(_Q_UNION.findall(line))
+        if not _Q_FROMLINE.match(line):
+            n_dots += len(_Q_DOTS.findall(line))
+    return n_or, n_like, n_union, n_dots
+
+
+GRAPH_ONLY = {"smell_or", "smell_like", "smell_union", "smell_dots", "body_crc", "lock_loop", "lock_wide", "lock_excl", "tx_loop", "tx_query_loop", "sketch", "body_hash", "approx", "comment_lines", "smell_star", "smell_virtual", "smell_nested"}  # только для графа, в Qdrant не пишем
+SKETCH_K = 32  # размер bottom-k сигнатуры для поиска клонов
+CLONE_MIN_LINES = 25
+_CLOSE = re.compile(r"(?i)^\s*(?:КонецЕсли|КонецЦикла|КонецПопытки|EndIf|EndDo|EndTry)\b")
 BODY_MAX = 6000  # полный текст в payload; больше — обрезаем (эмбеддинг всё равно видит начало)
 VERSION = "procs-v1"
 
@@ -109,9 +166,25 @@ def _leading_comment(block: str) -> str:
     return " ".join(x for x in doc if x)[:600]
 
 
-def iter_procs(chunks_jsonl: Path) -> Iterator[dict[str, Any]]:
+def _read_source(code_dir: Path | None, rel: str) -> str | None:
+    """Исходник модуля из выгрузки: точные длина и строки (склейка чанков теряет куски)."""
+    if not code_dir or not rel:
+        return None
+    try:
+        f = Path(code_dir) / rel
+        if f.is_file():
+            return f.read_text(encoding="utf-8-sig", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+    except OSError:
+        pass
+    return None
+
+
+def iter_procs(chunks_jsonl: Path, code_dir: Path | str | None = None) -> Iterator[dict[str, Any]]:
     for pl0, code in _iter_modules_sorted(chunks_jsonl):
         path = str(pl0.get("source_path") or "")
+        src_text = _read_source(Path(code_dir) if code_dir else None, path)
+        approx = src_text is None  # нет текстового файла (обычная форма): строки и длина приблизительные
+        code = src_text or code
         role = _module_role(path)
         form = None
         mm = re.search(r"/Forms/([^/]+)/", path.replace("\\", "/"))
@@ -123,6 +196,7 @@ def iter_procs(chunks_jsonl: Path) -> Iterator[dict[str, Any]]:
             m = _DECL.search(block)
             if not m:
                 continue  # шапка модуля без процедур (переменные, #Область) — не процедура
+            line_start += block.count("\n", 0, m.start())  # строка самого объявления, а не комментария/директивы над ним
             kind, name, params, tail = m.group(1), m.group(2), m.group(3), m.group(4)
             sig = f"{kind} {name}({params.strip()}){(' ' + tail.strip()) if tail.strip() else ''}".strip()[:300]
             export = bool(re.search(r"\bЭкспорт\b|\bExport\b", sig, re.I))
@@ -132,13 +206,57 @@ def iter_procs(chunks_jsonl: Path) -> Iterator[dict[str, Any]]:
                     directive = ln.strip()
             doc = _leading_comment(block[: m.start()])
             body = block[m.start():]
+            em = _END_PROC.search(body, m.end())
+            if em:  # склейка чанков могла примешать соседей: считаем только до собственного конца
+                body = body[:em.end()]
             callees: list[str] = []
             for pref, nm in _CALL.findall(body[len(m.group(0)):]):
                 if nm.lower() in _SKIP:
                     continue
                 callees.append(f"{pref}.{nm}" if pref else nm)
             callees = list(dict.fromkeys(callees))[:400]  # индекс «кто кого вызывает»: 40 теряли вызовы у крупных процедур
-            queries = len(re.findall(r"\bВЫБРАТЬ\b|\bSELECT\b", body, re.I))
+            selects = len(re.findall(r"\bВЫБРАТЬ\b|\bSELECT\b", body, re.I))
+            # «запрос» = объект Новый Запрос; ВЫБРАТЬ — части пакета/объединения, их десятки в одном запросе
+            queries = len(re.findall(r"\bНовый\s+Запрос\b|\bNew\s+Query\b", body, re.I)) or (1 if selects else 0)
+            branches = nesting = depth = loop_depth = loop_queries = 0
+            tx_open = 0
+            lock_loop = tx_loop = tx_query_loop = 0
+            body_nc = "\n".join(x for x in body.splitlines() if not x.lstrip().startswith("//"))
+            code_lines = comment_lines = 0
+            line_hashes: set[int] = set()
+            line_seq: list[int] = []
+            for source_line in body.splitlines():
+                line = source_line.split("//", 1)[0]
+                if source_line.lstrip().startswith("//"):
+                    comment_lines += 1
+                if line.strip():
+                    code_lines += 1  # без пустых строк и комментариев
+                    h = zlib.crc32(" ".join(line.lower().split()).encode("utf-8"))
+                    line_hashes.add(h)
+                    line_seq.append(h)
+                if _CLOSE.match(line):
+                    depth = max(0, depth - 1)
+                if _LOOP_CLOSE.match(line):
+                    loop_depth = max(0, loop_depth - 1)
+                if _LOOP_OPEN.match(line):
+                    loop_depth += 1
+                if loop_depth and _EXEC.search(line):
+                    loop_queries += 1
+                    if tx_open:
+                        tx_query_loop += 1  # запрос в цикле внутри транзакции — блокировки держатся всё время цикла
+                if loop_depth and _LOCK_DO.search(line):
+                    lock_loop += 1
+                if _TX_BEGIN.search(line):
+                    if loop_depth:
+                        tx_loop += 1
+                    tx_open += 1
+                if _TX_END.search(line):
+                    tx_open = max(0, tx_open - 1)
+                if _BRANCH.match(line):
+                    branches += 1
+                if _OPEN.match(line):
+                    depth += 1
+                    nesting = max(nesting, depth)
             ident = f"{path}::{name}::{line_start}"
             yield {
                 "id": ident,
@@ -151,7 +269,26 @@ def iter_procs(chunks_jsonl: Path) -> Iterator[dict[str, Any]]:
                 "text": body[:BODY_MAX],
                 "truncated": len(body) > BODY_MAX,
                 "lines": body.count("\n") + 1,
+                "code_lines": code_lines,
+                "comment_lines": comment_lines,
+                "approx": approx,
+                "smell_star": len(_SMELL_STAR.findall(body_nc)),
+                "smell_virtual": len(_SMELL_VIRT.findall(body_nc)),
+                "smell_nested": len(_SMELL_NESTED.findall(body_nc)),
+                **dict(zip(("smell_or", "smell_like", "smell_union", "smell_dots"), query_smells(body_nc))),
+                "body_crc": zlib.crc32(",".join(map(str, line_seq)).encode()),  # отпечаток текста без комментариев и пробелов — для сравнения сборок
+                "lock_loop": lock_loop,
+                "tx_loop": tx_loop,
+                "tx_query_loop": tx_query_loop,
+                # блокировка таблицы целиком: Добавить("Регистр…") без УстановитьЗначение/ИсточникДанных
+                "lock_wide": 1 if (_LOCK_NEW.search(body_nc) and _LOCK_ADD.search(body_nc) and not _LOCK_KEYS.search(body_nc)) else 0,
+                "lock_excl": len(_LOCK_EXCL.findall(body_nc)),
+                "sketch": tuple(sorted(line_hashes)[:SKETCH_K]) if code_lines >= CLONE_MIN_LINES else (),
+                "body_hash": zlib.crc32(("\n".join(sorted(map(str, line_hashes)))).encode()) if code_lines >= CLONE_MIN_LINES else 0,
                 "queries": queries,
+                "branches": branches,
+                "loop_queries": loop_queries,
+                "nesting": nesting,
                 "callees": callees,
                 "words": proc_words([name]),
                 "source_path": path,
@@ -234,7 +371,7 @@ def index_procs(cfg: dict[str, Any], chunks_jsonl: Path | str, *, recreate: bool
             vecs = emb.embed_batch([emb.prepare_passage(embed_text(p), max_chars=1100) for p in todo])
             _check_vectors(vecs)
             pts = [
-                qm.PointStruct(id=_pid(p["id"]), vector=v, payload={**p, "ver": VERSION + str(len(p["text"]))})
+                qm.PointStruct(id=_pid(p["id"]), vector=v, payload={**{k: v for k, v in p.items() if k not in GRAPH_ONLY}, "ver": VERSION + str(len(p["text"]))})
                 for p, v in zip(todo, vecs)
             ]
             _retry(lambda: client.upsert(collection_name=col, points=pts), log=log)

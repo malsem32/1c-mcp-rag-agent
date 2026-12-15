@@ -280,6 +280,7 @@ def ordinary_form_layout(
     form_text: str,
     module_text: str = "",
     object_attrs: dict[str, str] | None = None,
+    with_geometry: bool = False,
 ) -> dict[str, Any]:
     """
     form_text — текст …/form (обычная форма). module_text — модуль формы (для сверки обработчиков).
@@ -448,6 +449,8 @@ def ordinary_form_layout(
     other_bound = [h for h in _handlers(top) if h not in used and h not in form_events]
 
     for it in elements:
+        if with_geometry:  # координаты и номер страницы панели — для отрисовки формы в анализаторе
+            it["rect"], it["page_idx"] = it.get("_rect") or [], it.get("_page", -1)
         it.pop("_rect", None)
         it.pop("_page", None)
     out: dict[str, Any] = {

@@ -61,7 +61,7 @@ def _unpack_bin(path: Path) -> tuple[str, str]:
     return d.get("F/form", ""), d.get("F/module", "")
 
 
-def load_form_layout(obj_dir: Path, form_name: str, *, full_name: str = "") -> dict[str, Any]:
+def load_form_layout(obj_dir: Path, form_name: str, *, full_name: str = "", with_geometry: bool = False) -> dict[str, Any]:
     """Полная раскладка формы из выгрузки (оба вида). Ошибка — {"error", "available_forms"}."""
     from tools.managed_form import managed_form_layout
     from tools.ordinary_form import ordinary_form_layout
@@ -81,7 +81,7 @@ def load_form_layout(obj_dir: Path, form_name: str, *, full_name: str = "") -> d
         form_text, module = _unpack_bin(binf)
         if not form_text:
             return {"error": f"Не удалось разобрать обычную форму {form_name} (Form.bin)", "form_path": str(binf)}
-        lay = ordinary_form_layout(form_text, module, {k: v.get("synonym", "") for k, v in attrs.items()})
+        lay = ordinary_form_layout(form_text, module, {k: v.get("synonym", "") for k, v in attrs.items()}, with_geometry=with_geometry)
         lay["form_path"], lay["module_path"] = str(binf), (str(binf) + "#module" if module else None)
         lay["_module_text"] = module
     else:

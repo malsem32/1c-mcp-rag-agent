@@ -362,6 +362,52 @@ async def upload_external_file(request):  # type: ignore[no-untyped-def]
 _LOOPBACK = {"127.0.0.1", "localhost", "::1"}
 
 
+def _rpc_peer() -> str:
+    try:
+        from fastmcp.server.dependencies import get_http_request
+
+        c = get_http_request().client
+        return c.host if c else "?"
+    except Exception:
+        return "-"
+
+
+def _rpc_detail(context: Any, result: Any) -> str:
+    msg = context.message
+    if context.method == "initialize":
+        ci = getattr(getattr(msg, "params", msg), "clientInfo", None)
+        return f"client={getattr(ci, 'name', '?')} {getattr(ci, 'version', '')}".rstrip()
+    if context.method == "tools/call":
+        return f"tool={getattr(msg, 'name', '?')}"
+    if context.method == "tools/list":
+        tools = getattr(result, "tools", result)
+        return f"tools={len(tools)}" if isinstance(tools, (list, tuple)) else ""
+    return ""
+
+
+def _make_request_log() -> Any:
+    """Строка в лог на каждый JSON-RPC: IP клиента, метод, итог. Диагностика клиентов по сети."""
+    import time
+
+    from fastmcp.server.middleware import Middleware
+
+    class RequestLog(Middleware):
+        async def on_message(self, context, call_next):  # type: ignore[override]
+            t0 = time.time()
+            head = f"RPC {_rpc_peer()} {context.method}"
+            try:
+                result = await call_next(context)
+            except Exception as e:
+                print(f"{head} ERROR {type(e).__name__}: {e}", file=sys.stderr, flush=True)
+                raise
+            detail = _rpc_detail(context, result)
+            ms = (time.time() - t0) * 1000
+            print(f"{head} {detail} {ms:.0f}ms".replace("  ", " "), file=sys.stderr, flush=True)
+            return result
+
+    return RequestLog()
+
+
 def _warmup() -> None:
     """Прогрев в фоне: модель эмбеддингов и каталог объектов, чтобы первый tool-вызов не ждал холодного старта."""
     import time
@@ -380,6 +426,61 @@ def _warmup() -> None:
     except Exception as e:
         print(f"warmup embed: {e}", file=sys.stderr)
     print(f"warmup done in {time.time() - t0:.1f}s", file=sys.stderr)
+
+
+def _mount_analyzer() -> str:
+    """Веб-интерфейс «Анализатор 1С» на том же порту, что и MCP: / (→ /graph) и /api/graph/*.
+
+    Обработчик панели работает на внутреннем loopback-порту, MCP проксирует к нему только
+    нужные пути (остальное управление панели — запуск/остановка MCP, ключи — наружу не выставляется).
+    """
+    import asyncio
+    import urllib.error
+    import urllib.request
+    from http.server import ThreadingHTTPServer
+
+    from starlette.responses import Response
+
+    from panel.server import Handler
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    inner = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, name="analyzer-panel", daemon=True).start()
+
+    def forward(method: str, target: str, body: bytes, ctype: str) -> tuple[int, str, bytes]:
+        req = urllib.request.Request(f"http://127.0.0.1:{inner}{target}", data=body if method == "POST" else None, method=method)
+        req.add_header("X-Panel", "1")
+        if ctype:
+            req.add_header("Content-Type", ctype)
+        try:
+            with urllib.request.urlopen(req, timeout=600) as r:
+                return r.status, r.headers.get("Content-Type", "application/json"), r.read()
+        except urllib.error.HTTPError as e:
+            return e.code, e.headers.get("Content-Type", "text/plain"), e.read()
+
+    async def proxy(request):  # type: ignore[no-untyped-def]
+        # как и MCP, анализатор доступен по сети; пересборка индекса (POST) — только с этой же машины
+        client = request.client.host if request.client else ""
+        if request.method == "POST" and client not in _LOOPBACK:
+            return Response("Пересборка индекса запускается только с компьютера, где работает сервер", status_code=403)
+        if request.url.path.startswith("/api/") and request.headers.get("x-panel") != "1":  # как в панели: защита от запросов со сторонних страниц
+            return Response("forbidden", status_code=403)
+        target = request.url.path + (("?" + request.url.query) if request.url.query else "")
+        body = await request.body() if request.method == "POST" else b""
+        code, ctype, data = await asyncio.to_thread(forward, request.method, target, body, request.headers.get("content-type", ""))
+        if request.url.path == "/graph":  # ссылка на панель управления здесь не работает
+            data = data.replace('<a href="/">⚙ Панель</a>'.encode(), b"")
+        return Response(data, status_code=code, media_type=ctype, headers={"Cache-Control": "no-store"})
+
+    async def root(request):  # type: ignore[no-untyped-def]
+        from starlette.responses import RedirectResponse
+
+        return RedirectResponse("/graph", status_code=307)
+
+    mcp.custom_route("/", methods=["GET"])(root)
+    for route in ("/graph", "/api/graph/{rest:path}", "/api/log"):
+        mcp.custom_route(route, methods=["GET", "POST"])(proxy)
+    return "/graph"
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -417,8 +518,13 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 2
+    try:
+        print(f"Анализатор 1С: http://127.0.0.1:{a.port}{_mount_analyzer()} (в сети — как MCP)", file=sys.stderr)
+    except Exception as e:  # noqa: BLE001 — MCP должен работать и без веб-интерфейса
+        print(f"Анализатор 1С не подключён: {type(e).__name__}: {e}", file=sys.stderr)
     auth_note = "Bearer-токен обязателен" if mcp.auth else "без токена"
     print(f"MCP HTTP: http://{a.host}:{a.port}/mcp ({auth_note})", file=sys.stderr)
+    mcp.add_middleware(_make_request_log())
     # без сессий: после перезапуска сервера клиенты со старым Mcp-Session-Id получали 404,
     # а Codex не переподключается сам. Ответ — обычный JSON, без SSE.
     mcp.run(transport="http", host=a.host, port=a.port, show_banner=False,
