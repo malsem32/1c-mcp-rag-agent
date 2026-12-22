@@ -9,6 +9,42 @@ from typing import Any
 from tools.responses import need_clarification
 
 
+_MEASURE_WORDS = re.compile(
+    r"(?<![а-яё])(?:по\s+(?:контрагент|поставщик|клиент|покупател|номенклатур|товар|склад|организац|менеджер|"
+    r"ответствен|договор|месяц|квартал|недел|дня|год)\w*|сумм\w*|сколько|количеств\w*|сравн\w*|последн\w*|топ|"
+    r"покажи\w*|список|перечень|какие|есть|все|за)(?![а-яё])|(?<!\w)\d+(?!\w)", re.I)
+
+
+def _object_words(phrase: str, period: str = "", partner: str = "") -> str:
+    """Слова фразы, которые называют объект: без периода, мер, разрезов и имени контрагента."""
+    s = (phrase or "").lower().replace("ё", "е")
+    if partner:
+        s = re.sub(r"документ\w*\s+(?:по|для)\s+(?:контрагент\w*|клиент\w*|покупател\w*|поставщик\w*)?", " ", s)
+        s = s.replace(partner.lower().replace("ё", "е"), " ")
+    if period:
+        s = s.replace(period.lower().replace("ё", "е"), " ")
+    return re.sub(r"\s+", " ", _MEASURE_WORDS.sub(" ", s)).strip()
+
+
+def _named_document(phrase: str, period: str = "", partner: str = "", *, catalogs: bool = False) -> str:
+    """full_name документа (или справочника), который назван во фразе; "" — явно не назван."""
+    from tools.object_catalog import catalog_by_full_name, resolve_data_object
+
+    what = _object_words(phrase, period, partner)
+    words = [w for w in re.findall(r"[а-яa-z]+", what) if len(w) > 3]
+    # одно слово («продажи», «поступления») — это тема, а не имя документа: выберет compare_periods по объёму данных
+    if len(words) < (1 if catalogs else 2):
+        return ""
+    hit = resolve_data_object(what, classes=("Документ", "Справочник") if catalogs else ("Документ",))
+    fn = str(hit.get("full_name") or "")
+    if len(words) == 1 and fn.startswith("Документ."):
+        return ""
+    row = catalog_by_full_name().get(fn) or {}
+    # главное слово фразы обязано быть в названии: «оплаты от покупателей» — это не «Заказ покупателя»
+    label = f"{fn} {row.get('synonym') or ''}".lower().replace("ё", "е")
+    return fn if words[0][: max(3, min(5, len(words[0]) - 1))] in label else ""
+
+
 class ReportsMixin:
     def margin_report(
         self,
@@ -854,6 +890,17 @@ class ReportsMixin:
         result["auto_build"] = True
         return result
 
+    def _busiest_document(self, words: str) -> str:
+        """Список по одному слову («реализации»): из документов с этим словом — тот, где больше записей."""
+        from tools.object_catalog import resolve_full_name
+
+        found = resolve_full_name(words, class_prefix="Документ", top_k=12).get("candidates") or []
+        names = [str(c["full_name"]) for c in found if float(c.get("score") or 0) >= 50]
+        if len(names) < 2:
+            return names[0] if names else ""
+        volume = self._data_volume(names)
+        return max(names, key=lambda n: volume.get(n, -1))  # объём неизвестен — первый по названию
+
     def build_report(
         self,
         request: str = "",
@@ -877,7 +924,7 @@ class ReportsMixin:
         limit/offset/page — порция rows (модель: не хватило → offset+=limit).
         «Построй отчёт …» → report_builder.
         """
-        from tools.report_intent import detect_report_intent
+        from tools.report_intent import detect_report_intent, extract_period_from_text
         from tools.report_builder import is_report_builder_question
 
         raw = (request or search_query or "").strip()
@@ -971,7 +1018,10 @@ class ReportsMixin:
                 from tools.analyst_reports import is_analyst_question
             except Exception:
                 is_analyst_question = lambda _p: False  # noqa: E731
-            if is_analyst_question(raw):
+            # «заказы поставщику» — назван документ, а не просьба оценить поставщиков
+            if is_analyst_question(raw) and not (
+                "поставщик" in raw.lower() and _named_document(raw, extract_period_from_text(raw))
+            ):
                 out = self.analyst_report(
                     request=raw,
                     full_name=full_name or "",
@@ -1080,6 +1130,24 @@ class ReportsMixin:
         mode = intent.get("mode") or "summary"
         fn = (full_name or "").strip()
         prefer_kind = str(intent.get("prefer_kind") or "")
+        partner = str(intent.get("filter_text") or "").strip()
+        wants_list = bool(intent.get("list_existing"))
+        if intent.get("last_n"):
+            limit = int(intent["last_n"])
+        if not fn and raw and not search_query and prefer_kind != "register":
+            # объект — по всей фразе без мер, разрезов и периода: по отдельным словам «заказы поставщику»
+            # превращались в поступление, а «заказов покупателей» — в любой «заказ»
+            what = _object_words(raw, per, partner)
+            fn = _named_document(raw, per, partner, catalogs=wants_list and not per)
+            if not fn and wants_list and what:
+                fn = self._busiest_document(what)
+            if fn:
+                sq = ""  # иначе compare_periods заново ищет объект по отдельным словам
+            if partner and not what:
+                return need_clarification(
+                    f"Какие документы по «{partner}» показать? Назовите вид: реализации, поступления, заказы, оплаты…",
+                    about="object", missing=["full_name"],
+                )
 
         # --- справочник: простой список ---
         if mode == "catalog_list" or (
@@ -1144,13 +1212,6 @@ class ReportsMixin:
                     re.escape(filter_txt), " ", list_sq, flags=re.I
                 )
                 list_sq = re.sub(r"\s+", " ", list_sq).strip()
-            if not fn:
-                from tools.object_catalog import resolve_data_object
-
-                # вся фраза, а не list_sq: из «заказов покупателей» там остаётся одно «заказов»
-                hit = resolve_data_object(raw)
-                if hit.get("confident") and str(hit.get("full_name") or "").startswith("Документ."):
-                    fn = hit["full_name"]
             listed = self._list_recent_documents(
                 full_name=fn,
                 search_query=list_sq,
@@ -1158,11 +1219,13 @@ class ReportsMixin:
                 to_excel=False,
                 filename=filename,
                 title=title or (raw[:80] if raw else ""),
+                period=per,
+                partner=filter_txt,
             )
             if isinstance(listed, dict):
                 listed["intent"] = intent
                 # фильтр по контрагенту/имени из фразы
-                if filter_txt and isinstance(listed.get("rows"), list) and listed["rows"]:
+                if filter_txt and not listed.get("filter") and isinstance(listed.get("rows"), list) and listed["rows"]:
                     try:
                         from tools.dialog_context import _apply_text_filter
                     except Exception:
@@ -1241,7 +1304,7 @@ class ReportsMixin:
         if mode == "detail" and per:
             out = self.compare_periods(
                 full_name=fn,
-                search_query=sq or raw,
+                search_query=sq or ("" if fn else raw),
                 period=per,
                 group_by=gb,
                 metrics=met or "count",
@@ -1284,7 +1347,7 @@ class ReportsMixin:
             pass
         out = self.compare_periods(
             full_name=fn,
-            search_query=sq or raw,
+            search_query=sq or ("" if fn else raw),
             period=per,
             group_by=gb,
             metrics=met or "sum,count",

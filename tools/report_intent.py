@@ -204,7 +204,6 @@ def detect_report_intent(request: str) -> dict[str, Any]:
             "между контрагент",
             "в разрезе контрагент",
             "по контрагент",
-            "поставщик",
             "по поставщик",
             "в разрезе поставщик",
         )
@@ -280,6 +279,12 @@ def detect_report_intent(request: str) -> dict[str, Any]:
             "у каких",
         )
     )
+    # «последние 5 реализаций» — список записей, а не сумма за всё время
+    last_n = 0
+    m_last = re.search(r"последн\w*\s+(\d{1,3})\s+[а-я]|(?<!\d)(\d{1,3})\s+последн\w*\s+[а-я]", t)
+    if m_last and not period:
+        last_n = int(m_last.group(1) or m_last.group(2))
+        list_existing = True
     # явный список / детализация
     docs_by_partner = bool(
         re.search(r"документ\w*\s+(по|для)\s+", t)
@@ -462,7 +467,8 @@ def detect_report_intent(request: str) -> dict[str, Any]:
         if w not in _STOP
         and w not in _GROUP_STOP
         and w not in _LIST_STOP
-        and not re.fullmatch(r"\d{4}", w)
+        and not w.isdigit()
+        and not (last_n and w.startswith("последн"))
         and len(w) >= 2
     ]
     search = " ".join(keep).strip()
@@ -481,6 +487,12 @@ def detect_report_intent(request: str) -> dict[str, Any]:
         from tools.business_stems import PURCHASE_SEARCH
 
         search = f"{search} {PURCHASE_SEARCH}".strip()
+
+    # «топ 10 покупателей» — объект не назван: клиенты ранжируются по продажам, поставщики — по закупкам
+    if not search and group_by == "контрагент" and re.search(r"топ|рейтинг|лучш|крупнейш", t):
+        from tools.business_stems import PURCHASE_SEARCH, SALES_SEARCH
+
+        search = PURCHASE_SEARCH if "поставщик" in t else SALES_SEARCH
 
     if not search:
         # fallback по доменам (универсальные стемы, не fixed Документ.X)
@@ -551,5 +563,6 @@ def detect_report_intent(request: str) -> dict[str, Any]:
         "prefer_kind": prefer_kind,
         "list_existing": bool(list_existing),
         "filter_text": filter_name or "",
+        "last_n": last_n,
         "raw": request,
     }

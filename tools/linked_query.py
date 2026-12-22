@@ -134,7 +134,7 @@ def is_linked_or_debt_data_question(phrase: str) -> bool:
             for x in ("задолжен", "неоплач", "долг", "остатк", "взаиморасч")
         ) and not is_stock_balances_question(phrase):
             return False
-    if any(m in pl for m in markers):
+    if any(m in pl for m in markers) or re.search(r"(?<![а-я])(?:кто|сколько)\s+(?:\w+\s+){0,2}долж(?:ен|ны)(?![а-я])", pl):
         return True
     if re.search(r"остатк\w*\s+(по|взаиморасч|товар|склад)", pl):
         return True
@@ -846,6 +846,12 @@ def build_join_doc_and_balances(
     }
 
 
+def _is_tax_register(full_name: str, phrase: str) -> bool:
+    """Регистр налогового учёта (НДС, НДФЛ, УСН…), о котором в вопросе не спрашивали."""
+    name = str(full_name or "").lower().split(".")[-1]
+    return any(x in name and x not in phrase for x in ("ндс", "ндфл", "усн", "енвд", "налог"))
+
+
 def plan_linked_query(
     request: str = "",
     *,
@@ -868,8 +874,10 @@ def plan_linked_query(
             as_of_expr = to_datavremya(as_of, end_of_day=True)
         except Exception:
             as_of_expr = _end_of_year(year)
-    elif stockish0 and not has_year_in_phrase:
-        # «сколько на складах осталось» → срез на сейчас, не «укажите период»
+    elif not has_year_in_phrase and (
+        stockish0 or (is_linked_or_debt_data_question(req) and not re.search(r"прошл|конец|начал", req.lower()))
+    ):
+        # «сколько на складах осталось», «кто нам должен» → срез на сейчас, а не на конец прошлого года
         from datetime import datetime as _dt
 
         now = _dt.now()
@@ -1005,6 +1013,8 @@ def plan_linked_query(
             return 20
 
         objs = sorted(objs, key=_stock_obj_rank)
+    elif any(x in pl_early for x in ("задолжен", "взаиморасч", "долг")):
+        objs = sorted(objs, key=lambda o: _is_tax_register(o["full_name"], pl_early))
 
     if not objs:
         return {
@@ -1084,6 +1094,21 @@ def plan_linked_query(
             if k in names
         )
         sc -= qty_hits * 4
+        # долг — чей-то: нужен разрез по контрагенту; налоговый учёт — только если о нём спросили
+        if any(
+            f.get("kind") == "dimension"
+            and re.match(r"контрагент|партн[её]р|клиент|покупател|поставщик", str(f.get("name") or "").lower())
+            for f in (d.get("fields") or [])
+        ):
+            sc += 30
+        own = fn.split(".")[-1]
+        if "взаиморасч" in own:
+            sc += 10
+        if re.search(r"контрагент|партн[её]р|клиент|покупател|поставщик", own):
+            sc += 10
+        sc -= len(re.findall(r"[А-ЯЁA-Z][а-яёa-z]*", str(d.get("full_name") or "").split(".")[-1]))
+        if _is_tax_register(fn, req.lower()):
+            sc -= 40
         return sc
 
     debtish = is_linked_or_debt_data_question(req)
@@ -1131,7 +1156,8 @@ def plan_linked_query(
                 )
             ):
                 sc -= 80
-            return sc
+            # при равенстве — имя без лишних уточнений («…НалоговыйУчет», «Партии…»)
+            return sc - len(re.findall(r"[А-ЯЁA-Z][а-яёa-z]*", str(d.get("full_name") or "").split(".")[-1]))
 
         regs = sorted(regs, key=_stock_score, reverse=True)
 

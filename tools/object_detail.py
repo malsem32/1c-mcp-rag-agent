@@ -199,6 +199,50 @@ def _extract_top_level_blocks(text: str, tag: str) -> list[str]:
     return blocks
 
 
+def _standard_attributes(pref: str, name: str, text: str) -> list[dict[str, str]]:
+    """
+    Стандартные реквизиты платформы: в XML выгрузки их нет среди <Attribute>, а без них роль «дата» документа
+    доставалась любому полю «Дата…» и отчёты считались не по той дате. Набор зависит от свойств объекта.
+    """
+    m = re.search(r"<Properties>(.*?)</Properties>", text, re.S)
+    head = m.group(1) if m else ""
+
+    def prop(tag: str) -> str:
+        p = re.search(rf"<{tag}>([^<]*)</{tag}>", head)
+        return p.group(1).strip() if p else ""
+
+    out: list[tuple[str, str, str]] = []
+    ref_types = {"Документ": "ДокументСсылка", "Справочник": "СправочникСсылка", "ПланВидовХарактеристик":
+                 "ПланВидовХарактеристикСсылка", "ПланСчетов": "ПланСчетовСсылка", "ПланОбмена": "ПланОбменаСсылка",
+                 "БизнесПроцесс": "БизнесПроцессСсылка", "Задача": "ЗадачаСсылка", "ПланВидовРасчета": "ПланВидовРасчетаСсылка"}
+    if pref in ref_types:
+        out += [("Ссылка", "Ссылка", f"{ref_types[pref]}.{name}"), ("ПометкаУдаления", "Пометка удаления", "Булево")]
+        if pref in ("Документ", "БизнесПроцесс", "Задача"):
+            out.append(("Дата", "Дата", "Дата"))
+            if prop("NumberLength") != "0":
+                out.append(("Номер", "Номер", "Число" if prop("NumberType") == "Number" else "Строка"))
+            if pref == "Документ":
+                out.append(("Проведен", "Проведен", "Булево"))
+        elif prop("CodeLength") != "0":
+            out.append(("Код", "Код", "Число" if prop("CodeType") == "Number" else "Строка"))
+        if pref != "Документ" and prop("DescriptionLength") not in ("", "0"):
+            out.append(("Наименование", "Наименование", "Строка"))
+        if prop("Hierarchical") == "true":
+            out.append(("Родитель", "Родитель", f"{ref_types[pref]}.{name}"))
+            if prop("HierarchyType") != "HierarchyOfItems":
+                out.append(("ЭтоГруппа", "Это группа", "Булево"))
+        if pref == "Справочник" and re.search(r"<Owners>\s*<", head):
+            out.append(("Владелец", "Владелец", ""))
+    elif pref in ("РегистрНакопления", "РегистрБухгалтерии"):
+        out += [("Период", "Период", "Дата"), ("Регистратор", "Регистратор", ""), ("Активность", "Активность", "Булево")]
+    elif pref == "РегистрСведений":
+        if prop("InformationRegisterPeriodicity") not in ("", "Nonperiodical"):
+            out.append(("Период", "Период", "Дата"))
+        if prop("WriteMode") == "RecorderSubordinate":
+            out += [("Регистратор", "Регистратор", ""), ("Активность", "Активность", "Булево")]
+    return [{"name": n, "synonym": s, "type": t, "kind": "standard"} for n, s, t in out]
+
+
 def read_object_meta_xml(
     full_name: str,
     *,
@@ -269,6 +313,10 @@ def read_object_meta_xml(
         a = _props_block_fields(pm.group(1) if pm else ab)
         if a.get("name"):
             attributes.append(a)
+
+    own = {a["name"] for a in attributes}
+    pref, short = parse_full_name(full_name)
+    attributes = [a for a in _standard_attributes(pref, short, text) if a["name"] not in own] + attributes
 
     # Dimensions / Resources (registers)
     dimensions: list[dict[str, str]] = []

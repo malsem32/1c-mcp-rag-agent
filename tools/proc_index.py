@@ -61,7 +61,8 @@ def find_definitions(proc: str, module: str = "", *, limit: int = 20) -> list[di
     if module:
         must.append(qm.FieldCondition(key="source_path", match=qm.MatchText(text=module)))
     rows = _scroll_payload(client, col, scroll_filter=qm.Filter(must=must), limit=200)
-    pat = re.compile(rf"(?im)^\s*(?:Процедура|Функция|Procedure|Function)\s+{re.escape(proc)}\s*\(")
+    # [ \t], а не \s: иначе совпадение начинается с пустой строки перед объявлением и сигнатура теряется
+    pat = re.compile(rf"(?im)^[ \t]*(?:Процедура|Функция|Procedure|Function)\s+{re.escape(proc)}\s*\(")
     out: list[dict[str, Any]] = []
     seen: set[str] = set()
     for pl in rows:
@@ -80,8 +81,11 @@ def find_definitions(proc: str, module: str = "", *, limit: int = 20) -> list[di
         m = pat.search(text)
         sig = ""
         if m:
+            # сигнатура бывает на нескольких строках — берём до закрывающей скобки и «Экспорт»
+            full = re.match(r"[^()]*\((?:[^()\"]|\"[^\"]*\")*\)[ \t]*(?:Экспорт|Export)?", text[m.start():], re.I)
             end = text.find("\n", m.start())
-            sig = text[m.start(): end if end > 0 else m.start() + 200].strip()[:200]
+            raw_sig = full.group(0) if full else text[m.start(): end if end > 0 else m.start() + 200]
+            sig = re.sub(r"\s+", " ", re.sub(r"//[^\n]*", "", raw_sig)).strip()
         out.append(
             {
                 "path": path,
@@ -89,8 +93,8 @@ def find_definitions(proc: str, module: str = "", *, limit: int = 20) -> list[di
                 "module_role": pl.get("module_role"),
                 "line_in_chunk": _line_of(text, pat),
                 "part": pl.get("part"),
-                "signature": sig,
-                "export": bool(re.search(r"\)\s*Экспорт", sig, re.I)),
+                "signature": sig[:400],
+                "export": bool(re.search(r"\)\s*(?:Экспорт|Export)", sig, re.I)),
             }
         )
         if len(out) >= limit:
@@ -100,8 +104,10 @@ def find_definitions(proc: str, module: str = "", *, limit: int = 20) -> list[di
     return out
 
 
-def find_call_sites(proc: str, module: str = "", *, limit: int = 20, scan: int = 1500) -> tuple[list[dict[str, Any]], int]:
-    """Места вызова: MatchText(text, proc) + regex «[Модуль.]Имя(» вне строки объявления."""
+def find_call_sites(
+    proc: str, module: str = "", *, limit: int = 20, scan: int = 1500, by_object: dict[str, int] | None = None
+) -> tuple[list[dict[str, Any]], int]:
+    """Места вызова (by_object — сюда складывается число вызовов по объектам): MatchText(text, proc) + regex «[Модуль.]Имя(» вне строки объявления."""
     from qdrant_client.http import models as qm
 
     from vector.catalog import _scroll_payload, collection_name, get_qdrant
@@ -120,19 +126,26 @@ def find_call_sites(proc: str, module: str = "", *, limit: int = 20, scan: int =
         + rf"{re.escape(proc)}\s*\(",
         re.I,
     )
+    # внутри своего модуля процедуру вызывают без имени модуля
+    own_call = re.compile(rf"(?<![\wА-Яа-яЁё.]){re.escape(proc)}\s*\(", re.I)
+    own_path = f"commonmodules/{module.lower()}/" if module else ""
     decl = re.compile(rf"(?i)^\s*(?:Процедура|Функция|Procedure|Function)\s+{re.escape(proc)}\s*\(")
     sites: list[dict[str, Any]] = []
     total = 0
     for pl in rows:
         text = str(pl.get("text") or "")
         path = str(pl.get("source_path") or "").replace("\\", "/")
+        own = bool(own_path) and path.lower().startswith(own_path)
         for i, ln in enumerate(text.splitlines(), 1):
-            if decl.search(ln) or not call.search(ln):
+            # имя в комментарии («КонецФункции // Имя()») — не вызов
+            code = re.sub(r'("[^"]*")|//.*', lambda m: m.group(1) or "", ln)
+            if decl.search(ln) or not (call.search(code) or (own and own_call.search(code))):
                 continue
             s = ln.strip()
-            if s.startswith("//"):
-                continue
             total += 1
+            if by_object is not None:
+                key = "/".join(path.split("/")[:2])
+                by_object[key] = by_object.get(key, 0) + 1
             if len(sites) < limit:
                 sites.append(
                     {
@@ -190,7 +203,8 @@ def proc_index(
         if not defs and mod:
             # модуль указан неточно — ищем без него
             defs = find_definitions(proc, "", limit=lim)
-        callers, total = find_call_sites(proc, mod, limit=lim)
+        by_object: dict[str, int] = {}
+        callers, total = find_call_sites(proc, mod, limit=lim, by_object=by_object)
     except Exception as e:
         return {"ok": False, "error": f"Qdrant недоступен: {e}", "procedure": proc}
 
@@ -208,6 +222,11 @@ def proc_index(
         ),
         "note": "Точный фильтр по payload Qdrant этой выгрузки (proc_names / text).",
     }
+    if total > len(callers):
+        # строк показано меньше, чем найдено: объекты перечисляем все, чтобы ни один не потерялся
+        top = sorted(by_object.items(), key=lambda kv: -kv[1])
+        out["callers_by_object"] = [f"{k} ({n})" for k, n in top[:80]]
+        out["callers_objects_total"] = len(top)
     if not defs:
         similar = similar_procedure_names(proc)
         if similar:

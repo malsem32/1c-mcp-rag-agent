@@ -524,7 +524,7 @@ _PRED_WORDS = re.compile(
 )
 
 
-def resolve_data_object(phrase: str, *, min_score: float = 70.0) -> dict[str, Any]:
+def resolve_data_object(phrase: str, *, min_score: float = 70.0, classes: tuple[str, ...] = ()) -> dict[str, Any]:
     """
     Объект-ТАБЛИЦА для списка/отчёта (документ, справочник, регистр) — классы без данных
     (общие модули, перечисления, обработки, регл. задания) исключены. Слова-предикаты
@@ -533,7 +533,7 @@ def resolve_data_object(phrase: str, *, min_score: float = 70.0) -> dict[str, An
     """
     cleaned = re.sub(r"\s+", " ", _PRED_WORDS.sub(" ", phrase or "")).strip() or (phrase or "")
     pooled: list[tuple[float, dict[str, Any]]] = []
-    for cls in DATA_CLASSES:
+    for cls in classes or DATA_CLASSES:
         rc = resolve_full_name(cleaned, class_prefix=cls, top_k=3)
         for c in rc.get("candidates") or []:
             pooled.append((float(c.get("score") or 0), c))

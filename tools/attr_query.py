@@ -754,7 +754,9 @@ def run_attr_query(
         try:
             from tools.object_catalog import resolve_data_object
 
-            rd = resolve_data_object(search)
+            # проведение бывает только у документов — регистр с похожим именем тут не кандидат
+            posted = re.search(r"(?<![а-яё])(?:не\s*)?провед[её]н", raw.lower())
+            rd = resolve_data_object(search, classes=("Документ",) if posted else ())
             if rd.get("full_name"):
                 fn = str(rd["full_name"])
                 alt = [c["full_name"] for c in rd.get("candidates") or [] if c["full_name"] != fn][:3]

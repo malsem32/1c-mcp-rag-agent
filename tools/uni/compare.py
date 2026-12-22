@@ -27,6 +27,8 @@ class CompareMixin:
         to_excel: bool = False,
         filename: str = "",
         title: str = "",
+        period: str = "",
+        partner: str = "",
     ) -> dict[str, Any]:
         """
         Список последних записей ЛЮБОГО объекта (документ/справочник) без периода.
@@ -186,10 +188,29 @@ class CompareMixin:
             order = f"Т.{name_f.name}"
         else:
             order = "Т.Ссылка УБЫВ"
+        where: list[str] = []
+        span = ""
+        if period and date_f:
+            from tools.period_parse import parse_periods
+
+            slices = parse_periods(period).get("slices") or []
+            if not slices:
+                return need_clarification(f"Не понял период «{period}».", about="period", missing=["period"])
+            first, last = min(slices, key=lambda s: s.start), max(slices, key=lambda s: s.end)
+            where.append(f"Т.{date_f.name} МЕЖДУ {first.datavremya_start()} И {last.datavremya_end()}")
+            span = f"{first.start:%d.%m.%Y} — {last.end:%d.%m.%Y}"
+        if partner and cp_f and is_reference_type(cp_f):
+            from tools.field_discovery import word_stem
+
+            # отбор в запросе: иначе контрагент искался бы только среди последних записей
+            stem = re.sub(r'["%_\[\]^]', "", word_stem(partner))
+            where.append(f'Т.{cp_f.name}.Наименование ПОДОБНО "%{stem}%"')
         q = (
             f"ВЫБРАТЬ ПЕРВЫЕ {lim} "
             + ", ".join(select_parts)
-            + f" ИЗ {name} КАК Т УПОРЯДОЧИТЬ ПО {order}"
+            + f" ИЗ {name} КАК Т"
+            + (" ГДЕ " + " И ".join(where) if where else "")
+            + f" УПОРЯДОЧИТЬ ПО {order}"
         )
         out = self.execute_query(q, limit=lim)
         if not isinstance(out, dict):
@@ -206,7 +227,8 @@ class CompareMixin:
             "count": len(rows) if isinstance(rows, list) else 0,
             "query": q,
             "note": (
-                f"Последние записи «{name}» (без фильтра периода, лимит {lim}). "
+                f"Последние записи «{name}» ({'период ' + span if span else 'без фильтра периода'}, лимит {lim}"
+                f"{'; могут быть ещё' if isinstance(rows, list) and len(rows) >= lim else ''}). "
                 "Суммы за период: build_report(request='… за <год>')."
             ),
             "prefer": (
@@ -214,6 +236,8 @@ class CompareMixin:
                 "Не list_metadata_types, не лекции про tools."
             ),
         }
+        if len(where) > (1 if span else 0):
+            result["filter"] = partner
         if cands:
             result["candidates"] = cands
         if to_excel:
@@ -1346,6 +1370,10 @@ class CompareMixin:
                 full_name=name,
             )
         _ms = (metrics or "sum").lower()
+        if not amt_f and not value_field and "count" in _ms:
+            # у документа нет суммы (перемещение и т.п.) — количество посчитать можно
+            _ms = "count"
+            cp_state["metrics"] = "count"
         if not amt_f and ("sum" in _ms or "сумм" in _ms):
             amt_opts = [
                 f.name
