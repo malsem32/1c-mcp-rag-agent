@@ -7,6 +7,7 @@ from typing import Any
 
 import httpx
 
+from backends.offline_backend import OfflineBackend
 from backends.base import OneCBackend
 
 
@@ -160,7 +161,8 @@ class HttpBackend(OneCBackend):
     def list_objects(self, metadata_type: str) -> dict[str, Any]:
         data = self._request("GET", "list", params={"type": metadata_type})
         if isinstance(data, dict) and data.get("error"):
-            return data
+            # метод не опубликован в сервисе — имена берём из каталога выгрузки, иначе «нет объектов» выглядит как факт
+            return OfflineBackend().list_objects(metadata_type) if "404" in str(data["error"]) else data
 
         grouped = self._normalize_list_payload(data)
         if not grouped:
@@ -250,7 +252,9 @@ class HttpBackend(OneCBackend):
             # fallback без rich (старый HTTP-сервис)
             raw = self._request("GET", "list", params={"type": object_type or "Все"})
         if isinstance(raw, dict) and raw.get("error"):
-            return raw
+            if "404" not in str(raw["error"]):
+                return raw
+            return OfflineBackend().find_metadata(search_query, object_type, limit)
 
         grouped = self._normalize_list_payload(raw)
         if object_type and object_type != "Все":

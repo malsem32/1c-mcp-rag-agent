@@ -58,6 +58,10 @@ class BaseMixin:
             if len(parts) >= 2:
                 name = f"{parts[0]}.{parts[1]}"
         structure = self.backend.get_object_structure(name)
+        if isinstance(structure, dict) and "404" in str(structure.get("error") or ""):
+            local = self.get_object_structure(name, include_form_layout=False)  # структура из выгрузки
+            if isinstance(local, dict) and not local.get("error"):
+                structure = local
         if not isinstance(structure, dict):
             return name, {"error": "Некорректный ответ структуры", "raw": str(structure)[:300]}
         return name, structure

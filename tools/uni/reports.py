@@ -1144,6 +1144,13 @@ class ReportsMixin:
                     re.escape(filter_txt), " ", list_sq, flags=re.I
                 )
                 list_sq = re.sub(r"\s+", " ", list_sq).strip()
+            if not fn:
+                from tools.object_catalog import resolve_data_object
+
+                # вся фраза, а не list_sq: из «заказов покупателей» там остаётся одно «заказов»
+                hit = resolve_data_object(raw)
+                if hit.get("confident") and str(hit.get("full_name") or "").startswith("Документ."):
+                    fn = hit["full_name"]
             listed = self._list_recent_documents(
                 full_name=fn,
                 search_query=list_sq,

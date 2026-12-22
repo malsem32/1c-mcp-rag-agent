@@ -41,6 +41,10 @@ def _search_all_documents(backend: Any, num: str, lim: int) -> dict[str, Any]:
         if isinstance(o, dict) and (o.get("full_name") or o.get("name"))
     ]
     names = [n for n in names if not any(b in n.lower() for b in _SERVICE_BLOCKED)]
+    if not names:
+        # без списка видов «не найден» было бы выдумкой
+        return {"ok": False, "number": num, "error": str(lst.get("error") or "Список видов документов не получен"),
+                "hint": "Укажите тип документа: full_name=Документ.X"}
     esc = num.replace('"', '""')
     cond = f'Д.Номер = "{esc}"'
     if re.fullmatch(r"\d+", num):

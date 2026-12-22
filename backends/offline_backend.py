@@ -66,15 +66,26 @@ class OfflineBackend(OneCBackend):
         q = (search_query or "").lower()
         mt = normalize_metadata_type(object_type) if object_type and object_type != "Все" else None
         want = METADATA_TYPES[mt]["dump_folder"] if mt in METADATA_TYPES else None
+        from tools.object_catalog import catalog_by_full_name, resolve_full_name
+
+        known = catalog_by_full_name()
         res = []
+        # сначала то, что выбрал бы резолвер (основной объект выше «Отражение…НДС»), затем прочие совпадения
+        prefix_want = METADATA_TYPES[mt]["full_name_prefix"] if mt in METADATA_TYPES else ""
+        ranked = resolve_full_name(search_query, class_prefix=prefix_want, top_k=10)["candidates"] if q else []
+        for c in ranked:
+            res.append({"name": c["full_name"].split(".", 1)[1], "full_name": c["full_name"], "synonym": c.get("synonym") or ""})
+        seen = {r["full_name"] for r in res}
         for n, f in _catalog():
             if want and f != want:
                 continue
             prefix = full_name_prefix_for_dump_folder(f)
-            if prefix and (not q or q in n.lower()):
-                res.append({"name": n, "full_name": f"{prefix}.{n}", "synonym": ""})
+            syn = str((known.get(f"{prefix}.{n}") or {}).get("synonym") or "")
+            if prefix and f"{prefix}.{n}" not in seen and (not q or q in n.lower() or q in syn.lower()):
+                res.append({"name": n, "full_name": f"{prefix}.{n}", "synonym": syn})
             if len(res) >= limit:
                 break
+        res = res[:limit]
         return {"search_query": search_query, "object_type": object_type, "source": "qdrant_catalog",
                 "found_count": len(res), "results": res}
 
