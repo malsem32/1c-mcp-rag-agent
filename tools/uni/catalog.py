@@ -73,6 +73,20 @@ def agent_visible_tool_names() -> frozenset[str]:
 
 TOOL_DEFINITIONS: list[dict[str, Any]] = [
     _tool(
+        "code_graph",
+        "Связи конфигурации из графа: где используется реквизит, что затронет изменение, кто вызывает, "
+        "права ролей на объект, подписки и задания, формы объекта, неиспользуемый код, проблемные запросы.",
+        {
+            "request": {"type": "string", "description": "фраза пользователя целиком", "default": ""},
+            "kind": {"type": "string", "description": "usage | impact | callers | rights | events | forms | unused | problems | passport; пусто = по фразе", "default": ""},
+            "full_name": {"type": "string", "description": "объект: Документ.Имя, Справочник.Имя", "default": ""},
+            "procedure": {"type": "string", "description": "имя процедуры для impact/callers", "default": ""},
+            "attribute": {"type": "string", "description": "имя реквизита для usage", "default": ""},
+            "limit": {"type": "integer", "description": "сколько строк вернуть (1-200)", "default": 30},
+        },
+        ["request"],
+    ),
+    _tool(
         "explain_config",
         "Прочие разделы конфигурации по фразе (подписки, регламентные задания, RLS, HTTP-сервисы, обмен, "
         "общие реквизиты, события форм, макеты печатных форм, запрос СКД, опасный код).",
@@ -667,7 +681,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     _tool(
         "read_code",
         "КОГДА: прочитать ОКНО строк модуля (после search_code/outline). "
-        "max_lines ≤80–120. НЕ весь модуль (32k context). "
+        "max_lines ≤80–120. НЕ весь модуль сразу. "
         "ВЕРНЁТ: {content с номерами строк, start_line, end_line}.",
         {
             "path": {"type": "string", "description": "path к .bsl", "default": ""},

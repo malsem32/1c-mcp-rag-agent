@@ -71,7 +71,7 @@ VISIBLE: frozenset[str] = frozenset(
         "resolve_object", "list_objects", "describe_object", "explain_config",
         # код
         "inspect_code", "search_code", "read_code", "proc_index", "trace_calls", "explain_fill",
-        "analyze_object_movements", "explain_command", "audit_query_code", "analyze_locks",
+        "analyze_object_movements", "explain_command", "audit_query_code", "analyze_locks", "code_graph",
         # справка, доступ, журнал, файлы, о себе
         "code_help", "access_overview", "analyze_event_log", "inspect_external_processing", "build_external_processing", "agent_capabilities",
     }

@@ -230,6 +230,19 @@ def _det_security(raw: str, pl: str, sp: str, ctx: str) -> dict | None:
     return None
 
 
+def _det_graph(raw: str, pl: str, sp: str, ctx: str) -> dict | None:
+    """Вопросы по связям конфигурации (использование реквизита, влияние правки, права на объект, формы) → code_graph."""
+    from tools.graph_tools import guess_kind, resolve_object
+
+    kind = guess_kind(sp) or guess_kind(raw)
+    if not kind:
+        return None
+    # права и формы — только когда объект назван уверенно, иначе это общий вопрос о доступе или формах
+    if kind in ("rights", "forms", "usage") and not resolve_object(raw)[0]:
+        return None
+    return _d("code_graph", {"request": raw, "kind": kind}, 0.93, "связи конфигурации: " + kind)
+
+
 def _det_locks(raw: str, pl: str, sp: str, ctx: str) -> dict | None:
     if re.search(r"чем\s+отлича|что\s+такое|разница\s+между", sp):
         return None  # теория — справка платформы
@@ -608,6 +621,7 @@ DETECTORS: tuple[Callable[[str, str, str, str], dict | None], ...] = (
     _det_platform_help,
     _det_security,
     _det_query_audit,
+    _det_graph,
     _det_locks,
     _det_subscriptions,
     _det_skd,

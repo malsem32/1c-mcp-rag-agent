@@ -2803,6 +2803,11 @@ def inspect_code(
             # path задан явно: объект — из path, фраза не подменяет модуль
             obj_stem = _module_object_of({"path": sp})[1]
         else:
+            # сначала точное имя или «класс + имя» из каталога: эвристика ниже по обрывкам слов
+            # уводила «документ Событие» в константу «…РегистрациюСобытий»
+            from tools.name_match import resolve_object_full_name
+
+            exact_full = resolve_object_full_name(req, strict=True)
             try:
                 from tools.object_movements import (
                     _resolve_object_from_phrase,
@@ -2819,7 +2824,8 @@ def inspect_code(
                 )
                 cleaned = re.sub(r"\s+", " ", cleaned).strip()
                 obj_stem = (
-                    _resolve_object_from_phrase(cleaned)
+                    (exact_full.split(".", 1)[-1] if exact_full else "")
+                    or _resolve_object_from_phrase(cleaned)
                     or _resolve_object_from_phrase(req)
                     or ""
                 )

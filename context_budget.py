@@ -206,6 +206,8 @@ def tool_budget(tool_name: str | None, default_max: int = DEFAULT_TOOL_RESULT_MA
     """D: лимит символов для tool result (не выше default_max из config)."""
     name = (tool_name or "").strip()
     base = TOOL_BUDGETS.get(name, default_max)
+    # TOOL_BUDGETS заданы для окна 32k (общий потолок 8000); при большем потолке растут пропорционально
+    base = int(base * max(1.0, int(default_max) / DEFAULT_TOOL_RESULT_MAX_CHARS)) if name in TOOL_BUDGETS else base
     # per-tool бюджет может быть чуть выше общего (до 1.5×), иначе TOOL_BUDGETS не работают
     return max(1500, min(int(base), int(int(default_max) * 1.5)))
 

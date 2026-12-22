@@ -1198,6 +1198,7 @@ _TOOL_ROUTE: dict[str, str] = {
     "recommend_managed_locks": ROUTE_CODE,
     "scan_code_injection": ROUTE_CODE,
     "search_code": ROUTE_CODE,
+    "code_graph": ROUTE_CODE,
     "trace_calls": ROUTE_CODE,
     "test_connection": ROUTE_CONN,
     "analyst_report": ROUTE_DATA,

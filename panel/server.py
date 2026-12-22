@@ -791,8 +791,10 @@ class Handler(BaseHTTPRequestHandler):
                     # точные строки берём из файла выгрузки; формы из Form.bin — из Qdrant
                     try:
                         code_dir = cfg.get("code_dir")
-                        f = (Path(code_dir) / source) if code_dir and source else None
-                        if f and f.is_file() and ".." not in Path(source).parts:
+                        root = Path(code_dir).resolve() if code_dir else None
+                        f = (root / source).resolve() if root and source else None
+                        # только файлы внутри выгрузки: абсолютный путь и «..» не должны выводить наружу
+                        if f and f.is_relative_to(root) and f.suffix.lower() == ".bsl" and f.is_file():
                             rows = f.read_text(encoding="utf-8-sig", errors="replace").replace("\r\n", "\n").split("\n")
                             chunk = rows[start - 1:start - 1 + count]
                             return self._json({"ok": True, "path": source, "from_file": True, "total": len(rows),

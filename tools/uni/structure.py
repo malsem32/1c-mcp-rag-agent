@@ -505,6 +505,16 @@ class StructureMixin:
         fn = (full_name or "").strip()
         req = (request or "").strip()
         pl_req = req.lower().replace("ё", "е")
+        other_matches: list[str] = []
+        if fn and "." not in fn:
+            # имя без класса: берём по приоритету класса (документ/справочник раньше подсистемы) и называем остальные
+            from tools.object_catalog import catalog_by_full_name
+
+            order = ("Документ.", "Справочник.", "РегистрСведений.", "РегистрНакопления.")
+            same = sorted((f for f in catalog_by_full_name() if f.split(".", 1)[-1].casefold() == fn.casefold()),
+                          key=lambda f: next((i for i, p in enumerate(order) if f.startswith(p)), len(order)))
+            if same:
+                fn, other_matches = same[0], same[1:]
         if not fn and req:
             # каталог выгрузки: точное имя или «класс + уверенный матч» (справочник номенклатура)
             from tools.name_match import resolve_object_full_name
@@ -738,6 +748,8 @@ class StructureMixin:
                     "в макете/СКД объекта, не в служебном регистре. "
                     "Не выдумывай имена макетов, если их нет в templates."
                 )
+        if other_matches and isinstance(out, dict):
+            out = {**out, "other_matches": other_matches}  # то же имя есть у других объектов
         return out
 
     def search_fields(

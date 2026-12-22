@@ -21,6 +21,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import logging
+import json
 import os
 from typing import Any
 
@@ -146,7 +147,12 @@ class DispatchTool(Tool):
 
     async def run(self, arguments: dict[str, Any]):  # type: ignore[override]
         args = _coerce_args(arguments, self.parameters)
+        # лишние имена параметров раньше молча пропадали, и модель не понимала, почему ответ «не о том»
+        known = (self.parameters or {}).get("properties") or {}
+        unknown = sorted(set(args) - set(known))
         result = await anyio.to_thread.run_sync(tools.dispatch, self.name, args)
+        if unknown and isinstance(result, dict):
+            result = {**result, "ignored_params": unknown, "accepted_params": sorted(known)}
         if not isinstance(result, (dict, list, str)):
             result = {"result": result}
         return self.convert_result(result)
@@ -168,7 +174,7 @@ for _t in tools.openai_tools():
 # категория роутера → короткий список tools для модели, если уверенного маршрута нет
 _ROUTE_TOOLS: dict[str, list[str]] = {
     "build_epf": ["build_external_processing", "describe_object", "inspect_code", "code_help"],
-    "code": ["inspect_code", "proc_index", "trace_calls", "explain_fill", "explain_command", "search_code"],
+    "code": ["inspect_code", "code_graph", "proc_index", "trace_calls", "explain_fill", "explain_command", "search_code"],
     "data": ["build_report", "query_by_attributes", "document_by_number"],
     "structure": ["describe_object", "explain_command", "explain_config", "resolve_object"],
     "meta": ["resolve_object", "list_objects", "describe_object", "explain_config"],
@@ -428,6 +434,34 @@ def _warmup() -> None:
     print(f"warmup done in {time.time() - t0:.1f}s", file=sys.stderr)
 
 
+def _host_allowed(host: str) -> bool:
+    """Защита от DNS rebinding: пускаем обращение по IP-адресу, localhost или имени этой машины, но не по чужому домену."""
+    import ipaddress
+    import socket
+
+    name = host.strip().lower()
+    name = name[1:].split("]", 1)[0] if name.startswith("[") else name.rsplit(":", 1)[0]
+    try:
+        ipaddress.ip_address(name)
+        return True
+    except ValueError:
+        return name in {"localhost", socket.gethostname().lower(), socket.getfqdn().lower()}
+
+
+def _auth_ok(header: str, token: str) -> bool:
+    """Authorization: Bearer <токен> или Basic (пароль = токен)."""
+    import base64
+    import hmac
+
+    kind, _, value = header.partition(" ")
+    if kind.lower() == "basic":
+        try:
+            value = base64.b64decode(value).decode("utf-8").partition(":")[2]
+        except Exception:  # noqa: BLE001
+            return False
+    return bool(value) and hmac.compare_digest(value.strip().encode(), token.encode())
+
+
 def _mount_analyzer() -> str:
     """Веб-интерфейс «Анализатор 1С» на том же порту, что и MCP: / (→ /graph) и /api/graph/*.
 
@@ -458,9 +492,16 @@ def _mount_analyzer() -> str:
         except urllib.error.HTTPError as e:
             return e.code, e.headers.get("Content-Type", "text/plain"), e.read()
 
+    token = (os.environ.get("RAG_MCP_TOKEN") or "").strip()
+
     async def proxy(request):  # type: ignore[no-untyped-def]
         # как и MCP, анализатор доступен по сети; пересборка индекса (POST) — только с этой же машины
         client = request.client.host if request.client else ""
+        if not _host_allowed(request.headers.get("host", "")):
+            return Response("Откройте анализатор по IP-адресу или имени этого компьютера", status_code=403)
+        if client not in _LOOPBACK and token and not _auth_ok(request.headers.get("authorization", ""), token):
+            # браузер спросит логин и пароль: пароль — RAG_MCP_TOKEN, логин любой
+            return Response("Нужен токен", status_code=401, headers={"WWW-Authenticate": 'Basic realm="Analyzer 1C", charset="UTF-8"'})
         if request.method == "POST" and client not in _LOOPBACK:
             return Response("Пересборка индекса запускается только с компьютера, где работает сервер", status_code=403)
         if request.url.path.startswith("/api/") and request.headers.get("x-panel") != "1":  # как в панели: защита от запросов со сторонних страниц
@@ -470,6 +511,10 @@ def _mount_analyzer() -> str:
         code, ctype, data = await asyncio.to_thread(forward, request.method, target, body, request.headers.get("content-type", ""))
         if request.url.path == "/graph":  # ссылка на панель управления здесь не работает
             data = data.replace('<a href="/">⚙ Панель</a>'.encode(), b"")
+        if request.url.path == "/api/log" and client not in _LOOPBACK and code == 200:
+            # по сети — только ход сборки, без журналов и сведений о сервере
+            full = json.loads(data)
+            data = json.dumps({k: full.get(k) for k in ("running", "name", "step", "progress", "stages")}, ensure_ascii=False).encode()
         return Response(data, status_code=code, media_type=ctype, headers={"Cache-Control": "no-store"})
 
     async def root(request):  # type: ignore[no-untyped-def]

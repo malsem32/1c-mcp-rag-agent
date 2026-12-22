@@ -7,6 +7,8 @@ import sys
 import tempfile
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
@@ -272,3 +274,47 @@ def test_role_findings_and_lockchains():
     assert [d["size"] for d in r["duplicates"]] == [2]
     assert [o["label"] for o in r["orphans"]] == ["Справочник.Сирота"] and r["orphans_total"] == 1
     assert r["broad"][0]["objects"] == 1
+
+
+def test_full_text_and_module_body_reach_graph():
+    """Вызовы дальше BODY_MAX и из кода вне процедур не должны теряться (раньше такие функции считались неиспользуемыми)."""
+    long = "".join(f"\tПеременная{i} = {i};\n" for i in range(600))
+    code = ("Процедура Длинная()\n" + long + "\tДальняя();\nКонецПроцедуры\n\n"
+            "Функция Дальняя()\n\tВозврат 1;\nКонецФункции\n\n"
+            "Значение = ИзИнициализации();\n")
+    p = _procs(code)["Длинная"]
+    assert p["truncated"] and "Дальняя();" not in p["text"]
+    assert "Дальняя();" in p["full_text"]
+    assert "ИзИнициализации()" in p["module_body"] and "Дальняя();" not in p["module_body"]
+
+
+@pytest.mark.parametrize("phrase,kind", [
+    ("где в коде используется реквизит Ответственный документа Х", "usage"),
+    ("что сломается если изменить функцию ПолучитьЧтоТо", "impact"),
+    ("какие роли могут удалять документ Х", "rights"),
+    ("покажи формы документа Событие", "forms"),
+    ("найди неиспользуемые процедуры", "unused"),
+    ("продажи по клиентам за 2016", ""),
+    ("какие реквизиты у документа Х", ""),
+    ("почему не заполнился склад", ""),
+    ("пользователи ждут при проведении", ""),
+    ("покажи события формы документа Х", ""),
+    ("как заполняется реквизит Организация в документе Х", ""),
+    ("какие формы у справочника Х", ""),
+])
+def test_guess_graph_kind(phrase, kind):
+    from tools.graph_tools import guess_kind
+
+    assert guess_kind(phrase) == kind
+
+
+def test_analyzer_access_helpers():
+    import base64
+
+    from main import _auth_ok, _host_allowed
+
+    assert _host_allowed("127.0.0.1:8100") and _host_allowed("192.168.1.5:8100") and _host_allowed("localhost") and _host_allowed("[::1]:8100")
+    assert not _host_allowed("evil.example:8100")
+    basic = "Basic " + base64.b64encode("x:секрет".encode()).decode()
+    assert _auth_ok(basic, "секрет") and _auth_ok("Bearer abc", "abc")
+    assert not _auth_ok("Bearer abd", "abc") and not _auth_ok("", "abc") and not _auth_ok("Basic ???", "abc")

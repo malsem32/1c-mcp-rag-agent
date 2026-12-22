@@ -80,10 +80,11 @@ def query_smells(body_nc: str) -> tuple[int, int, int, int]:
     return n_or, n_like, n_union, n_dots
 
 
-GRAPH_ONLY = {"smell_or", "smell_like", "smell_union", "smell_dots", "body_crc", "lock_loop", "lock_wide", "lock_excl", "tx_loop", "tx_query_loop", "sketch", "body_hash", "approx", "comment_lines", "smell_star", "smell_virtual", "smell_nested"}  # только для графа, в Qdrant не пишем
+GRAPH_ONLY = {"full_text", "module_body", "smell_or", "smell_like", "smell_union", "smell_dots", "body_crc", "lock_loop", "lock_wide", "lock_excl", "tx_loop", "tx_query_loop", "sketch", "body_hash", "approx", "comment_lines", "smell_star", "smell_virtual", "smell_nested"}  # только для графа, в Qdrant не пишем
 SKETCH_K = 32  # размер bottom-k сигнатуры для поиска клонов
 CLONE_MIN_LINES = 25
 _CLOSE = re.compile(r"(?i)^\s*(?:КонецЕсли|КонецЦикла|КонецПопытки|EndIf|EndDo|EndTry)\b")
+_OUTSIDE_PROC = re.compile(r"(?ims)^[ \t]*(?:Процедура|Функция|Procedure|Function)\b.*?^[ \t]*(?:КонецПроцедуры|КонецФункции|EndProcedure|EndFunction)\b")
 BODY_MAX = 6000  # полный текст в payload; больше — обрезаем (эмбеддинг всё равно видит начало)
 VERSION = "procs-v1"
 
@@ -190,6 +191,8 @@ def iter_procs(chunks_jsonl: Path, code_dir: Path | str | None = None) -> Iterat
         mm = re.search(r"/Forms/([^/]+)/", path.replace("\\", "/"))
         if mm:
             form = mm.group(1)
+        # код вне процедур (инициализация модуля): вызовы оттуда тоже вызовы
+        module_body = _OUTSIDE_PROC.sub("", code)
         offset = 0
         for block in _split_by_procedures(code):
             line_start = code.count("\n", 0, max(code.find(block), 0)) + 1
@@ -267,6 +270,8 @@ def iter_procs(chunks_jsonl: Path, code_dir: Path | str | None = None) -> Iterat
                 "directive": directive,
                 "doc": doc,
                 "text": body[:BODY_MAX],
+                "full_text": body,  # графу нужен весь текст: вызовы и чтения таблиц бывают дальше BODY_MAX
+                "module_body": module_body,
                 "truncated": len(body) > BODY_MAX,
                 "lines": body.count("\n") + 1,
                 "code_lines": code_lines,

@@ -9,6 +9,7 @@ from typing import Any, Callable
 
 from backends.base import OneCBackend
 from context_budget import compact_json
+from tools.graph_tools import code_graph
 from tools.field_discovery import parse_structure_fields
 from tools.query_builder import (
     is_catalog,
@@ -157,6 +158,7 @@ class BaseMixin:
             "find_modules": self.find_modules,
             "module_outline": self.module_outline,
             "search_code": self.search_code,
+            "code_graph": code_graph,
             "read_code": self.read_code,
             "inspect_code": self.inspect_code,
             "inspect_external_processing": self.inspect_external_processing,

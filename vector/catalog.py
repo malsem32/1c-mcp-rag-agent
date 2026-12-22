@@ -48,13 +48,15 @@ def code_collection_ready(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
         client = get_qdrant(cfg)
         col = collection_name("code", cfg)
         n = _collection_points(client, col)
+        if n <= 0:
+            client.get_collections()  # сервер не отвечает → это не «пустая коллекция», переиндексация не нужна
     except Exception as exc:  # noqa: BLE001
         return {
             "ok": False,
             "ready": False,
             "source": "qdrant",
-            "error": str(exc),
-            "hint": "python scripts/index_qdrant.py --recreate",
+            "error": f"Qdrant недоступен: {exc}",
+            "hint": "Запустите Qdrant (панель → «Проверка и сервисы», или docker start rag_qdrant). Переиндексация не нужна.",
         }
     if n <= 0:
         return {

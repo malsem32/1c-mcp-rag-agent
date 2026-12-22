@@ -271,10 +271,17 @@ def build_graph(cfg: dict, *, source: Path | None = None, target: Path | None = 
                 rows = con.execute("SELECT id FROM nodes WHERE kind='procedure' AND label=? COLLATE NOCASE AND path=? LIMIT 2", (name, path)).fetchall()
             return rows[0][0] if len(rows) == 1 else None
 
+        seen_modules: set[str] = set()
         for p in iter_procs(src, cfg.get("code_dir")):
             path = str(p["source_path"])
             caller = "proc:" + str(p["id"])
-            body = str(p.get("text") or "")
+            body = str(p.get("full_text") or p.get("text") or "")
+            if path not in seen_modules:
+                seen_modules.add(path)
+                for line in str(p.get("module_body") or "").splitlines():
+                    code = line.split("//", 1)[0]
+                    called_names.update(n.casefold() for n in _STR_IDENT.findall(code))
+                    called_names.update(name.casefold() for _, name in _CALL.findall(code))
             if _QUERY_WORD.search(body):
                 refs = _query_refs(body, catalog_ids)
                 if refs:
