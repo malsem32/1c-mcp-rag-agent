@@ -269,9 +269,25 @@ class BaseMixin:
             from tools.tool_umbrella import visible_tool_payload
 
             result = visible_tool_payload(result)
+            if name == "describe_object":
+                from tools.uni.structure import slim_tabular
+
+                result = slim_tabular(result, str(args.get("section") or ""), str(args.get("request") or ""))
             if routed_from:
                 result.setdefault("_routed", f"{routed_from} → {name}")
-        return self._maybe_compact(result, tool_name=name)
+        out = self._maybe_compact(result, tool_name=name)
+        if isinstance(out, dict) and name in ("search_code", "read_code", "inspect_code", "trace_calls", "code_graph",
+                                              "describe_object", "proc_index", "explain_config"):
+            try:
+                from config import load_config
+                from vector.graph import outdated
+
+                note = outdated(load_config())
+                if note:
+                    out["index_outdated"] = note
+            except Exception:  # noqa: BLE001 — проверка свежести не должна ломать ответ
+                pass
+        return out
 
     def explain_config(self, request: str = "") -> dict[str, Any]:
         """Зонтик для разделов конфигурации; сюда попадаем, если роутер не выбрал узкий tool уверенно."""
@@ -336,6 +352,8 @@ class BaseMixin:
                     return json.loads(raw)
                 except Exception:
                     return slim
+            # 60 строк реквизитов — под окно 32k; при большом потолке отдаём все, чтобы не было второго вызова
+            attr_cap = 60 if self.tool_result_max_chars <= 8000 else 250
             slim = {
                 "ok": result.get("ok", True),
                 "tool": result.get("tool") or tool_name,
@@ -347,14 +365,15 @@ class BaseMixin:
                 "forms": (result.get("forms") or [])[:30],
                 "templates": (result.get("templates") or [])[:40],
                 "tabular_sections": (result.get("tabular_sections") or [])[:20],
-                "attributes_lines": (result.get("attributes_lines") or [])[:60],
+                "attributes_lines": (result.get("attributes_lines") or [])[:attr_cap],
+                "tabular_sections_note": result.get("tabular_sections_note"),
                 "hint": result.get("hint"),
             }
             # ужатие — только для модели: что не поместилось, явно посчитано и указано, как открыть «следующую страницу»
             fn = result.get("full_name") or ""
             cuts: list[str] = []
             for key, cap, nxt in (
-                ("attributes_lines", 60, f"list_object_attributes(full_name='{fn}', offset=60)"),
+                ("attributes_lines", attr_cap, f"list_object_attributes(full_name='{fn}', offset={attr_cap})"),
                 ("tabular_sections", 20, f"describe_object(full_name='{fn}') → tabular_sections / list_object_attributes(include_tabular=true)"),
                 ("forms", 30, f"describe_object(full_name='{fn}', form_name=<имя формы>)"),
                 ("templates", 40, f"explain_config(request='макет <имя> объекта {fn}')"),

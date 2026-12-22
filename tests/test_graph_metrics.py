@@ -335,3 +335,42 @@ def test_search_order_overlap_and_tool_errors():
             _raise_if_failed(bad, bad)
     for fine in ({"ok": True}, {"ok": False, "need_clarification": True, "error": "что именно?"}, {"matches": []}):
         _raise_if_failed(fine, fine)
+
+
+def test_slim_tabular_sections():
+    from tools.uni.structure import slim_tabular
+
+    cols = [{"name": "Номенклатура", "synonym": "Номенклатура", "type": "СправочникСсылка.Номенклатура"}]
+    res = {"full_name": "Документ.Х", "tabular_sections": [{"name": "Товары", "attributes": cols}, {"name": "Услуги", "attributes": cols}]}
+    short = slim_tabular(res)
+    assert short["tabular_sections"][0]["columns"] == "Номенклатура" and "tabular_sections_note" in short
+    named = slim_tabular(res, phrase="типы колонок табличной части услуги документа Х")["tabular_sections"]
+    assert "columns" in named[0] and named[1]["attributes"][0].endswith("СправочникСсылка.Номенклатура")
+    assert [t["name"] for t in slim_tabular(res, section="товары")["tabular_sections"]] == ["Товары"]
+    assert "нет" in slim_tabular(res, section="Х")["tabular_sections_note"]
+
+
+def test_manager_and_method_call_patterns():
+    from vector.graph import _MANAGER_CALL, _MANAGERS, _METHOD
+
+    code = "А = Документы.ЗаказПокупателя.ПолучитьСумму(Ссылка); Объект.Пересчитать(); Х = Модуль.Свойство.Добавить();"
+    calls = [c for c in _MANAGER_CALL.findall(code) if c[0].casefold() in _MANAGERS]
+    assert calls == [("Документы", "ЗаказПокупателя", "ПолучитьСумму")]
+    assert _METHOD.findall(code) == ["ПолучитьСумму", "Пересчитать", "Добавить"]
+
+
+def test_outdated_warning(tmp_path):
+    import os
+
+    from vector.graph import graph_path, outdated
+
+    dump, chunks = tmp_path / "Configuration.xml", tmp_path / "chunks.jsonl"
+    dump.write_text("x")
+    chunks.write_text("x")
+    cfg = {"paths": {"code_dir": str(tmp_path), "knowledge_dir": str(tmp_path)}, "qdrant": {"chunks_jsonl": str(chunks)}}
+    os.utime(dump, (1000, 1000))
+    os.utime(chunks, (2000, 2000))
+    assert outdated(cfg) == "" or graph_path(cfg).is_file()
+    os.utime(dump, (3000, 3000))
+    assert "переиндексируйте" in outdated(cfg)
+    assert outdated({}) == ""

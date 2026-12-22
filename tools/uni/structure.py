@@ -32,6 +32,45 @@ def _phrase_has_object_for_describe(phrase: str) -> bool:
         return False
 
 
+def slim_tabular(result: dict, section: str = "", phrase: str = "") -> dict:
+    """
+    Табличные части занимали две трети ответа (имя, синоним и дважды тип на каждую колонку).
+    По умолчанию — только имена колонок; подробно — названная часть (section или имя во фразе).
+    """
+    parts = result.get("tabular_sections")
+    if not isinstance(parts, list) or not parts:
+        return result
+    pl = (phrase or "").casefold()
+    words = set(re.findall(r"[\wа-яё]+", pl))
+    named = any(isinstance(t, dict) and str(t.get("name") or "").casefold() in words for t in parts)
+    all_types = not section and not named and bool(re.search(r"тип\w*\s[^?]*табличн|табличн\w*\s[^?]*тип", pl))
+    out, short = [], False
+    for t in parts:
+        cols = t.get("attributes") if isinstance(t, dict) else None
+        if not isinstance(cols, list):
+            out.append(t)
+            continue
+        name = str(t.get("name") or "")
+        full = all_types or name.casefold() == (section or "").casefold() or (not section and name.casefold() in words)
+        if section and not full:
+            continue
+        item = {k: v for k, v in t.items() if k not in ("attributes", "тип", "type")}
+        item["columns_total"] = len(cols)
+        if full:
+            item["attributes"] = [" | ".join(str(c.get(k) or "") for k in ("name", "synonym", "type")) if isinstance(c, dict) else str(c) for c in cols]
+        else:
+            short = True
+            item["columns"] = ", ".join(str(c.get("name") or "") if isinstance(c, dict) else str(c) for c in cols)
+        out.append(item)
+    res = {**result, "tabular_sections": out}
+    if section and not out:
+        res["tabular_sections_note"] = f"Табличной части «{section}» нет. Есть: " + ", ".join(str(t.get("name")) for t in parts if isinstance(t, dict))
+    elif short:
+        res["tabular_sections_note"] = (f"Колонки табличных частей перечислены только именами. Синонимы и типы: "
+                                        f"describe_object(full_name='{result.get('full_name')}', section='ИмяЧасти').")
+    return res
+
+
 class StructureMixin:
     def list_object_attributes(
         self,
@@ -496,6 +535,7 @@ class StructureMixin:
         include_form_layout: bool = True,
         form_name: str = "",
         tab: str = "",
+        section: str = "",
     ) -> dict[str, Any]:
         """
         Полное описание объекта: реквизиты, ТЧ, формы, макеты, команды;

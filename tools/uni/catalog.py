@@ -388,6 +388,11 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "description": "имя из forms[] этой базы; пусто = default_forms из метаданных",
                 "default": "",
             },
+            "section": {
+                "type": "string",
+                "description": "имя табличной части — её колонки с синонимами и типами",
+                "default": "",
+            },
             "tab": {
                 "type": "string",
                 "description": "вкладка формы (подпись страницы) — подробно только её элементы",

@@ -529,7 +529,7 @@ async function status(){let s=await api('/api/graph/status');const el=$('#status
   const old=s.stale||s.schema_ok===false;
   const when=s.built_at?new Date(s.built_at*1000).toLocaleString('ru',{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'}):'';
   el.textContent=`${old?(s.stale?'Индекс устарел · ':'Индекс без новых данных · '):'Готово · '}${s.nodes.toLocaleString('ru')} узлов, ${s.edges.toLocaleString('ru')} связей${when?' · собран '+when:''}`;
-  el.title=s.stale?'Выгрузка конфигурации новее графа — нажмите «Перестроить индекс»':s.schema_ok===false?'Граф собран старой версией: нет клонов, тяжёлых запросов и закомментированного кода':'';
+  el.title=s.stale?s.stale_note:s.schema_ok===false?'Граф собран старой версией: нет клонов, тяжёлых запросов и закомментированного кода':'';
   b.classList.toggle('warn',!!old);
   $('#systemName').textContent=s.collection||'Текущая конфигурация';loadFolders()}
 let buildPoll=null;

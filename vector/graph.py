@@ -5,10 +5,10 @@ from __future__ import annotations
 import hashlib
 import re
 import sqlite3
+import time
 import html
 import json
 from contextlib import closing
-from functools import lru_cache
 from pathlib import Path
 
 from vector.procs import iter_procs
@@ -21,6 +21,17 @@ _IDENT = re.compile(r"^[A-Za-z0-9_]+$")
 _CALL = re.compile(r"(?<![\wА-Яа-яЁё.])(?:([A-Za-zА-Яа-яЁё_][\wА-Яа-яЁё]*)\s*\.\s*)?([A-Za-zА-Яа-яЁё_][\wА-Яа-яЁё]{2,})\s*\(")
 _QUERY_REF = re.compile(r"(?i)\b(?:ИЗ|СОЕДИНЕНИЕ|FROM|JOIN)\s+([A-Za-zА-Яа-яЁё_][\wА-Яа-яЁё]*\.[A-Za-zА-Яа-яЁё_][\wА-Яа-яЁё]*)")
 _DECL = re.compile(r"(?i)^\s*(?:&\S+\s+)?(?:Процедура|Функция|Procedure|Function)\b")
+# Документы.Имя.Метод() — вызов из модуля менеджера; имя коллекции в языке → папка выгрузки
+_MANAGERS = {"документы": "Documents", "справочники": "Catalogs", "регистрысведений": "InformationRegisters",
+             "регистрынакопления": "AccumulationRegisters", "регистрыбухгалтерии": "AccountingRegisters",
+             "регистрырасчета": "CalculationRegisters", "отчеты": "Reports", "обработки": "DataProcessors",
+             "планывидовхарактеристик": "ChartsOfCharacteristicTypes", "планысчетов": "ChartsOfAccounts",
+             "планывидоврасчета": "ChartsOfCalculationTypes", "планыобмена": "ExchangePlans", "перечисления": "Enums",
+             "бизнеспроцессы": "BusinessProcesses", "задачи": "Tasks", "журналыдокументов": "DocumentJournals",
+             "константы": "Constants"}
+_NAME = r"[A-Za-zА-Яа-яЁё_][\wА-Яа-яЁё]*"
+_MANAGER_CALL = re.compile(rf"(?<![\wА-Яа-яЁё.])({_NAME})\s*\.\s*({_NAME})\s*\.\s*({_NAME})\s*\(")
+_METHOD = re.compile(rf"\.\s*({_NAME})\s*\(")  # любой вызов через точку: цель не определить, но имя используется
 _STR_IDENT = re.compile(r'"([A-Za-zА-Яа-яЁё_][\wА-Яа-яЁё]*)"')  # имя процедуры, переданное строкой (ОписаниеОповещения, обработчик ожидания)
 # стандартные события, которые платформа вызывает по имени
 _PLATFORM_HANDLERS = {n.casefold() for n in (
@@ -263,13 +274,26 @@ def build_graph(cfg: dict, *, source: Path | None = None, target: Path | None = 
         con.commit()
         # Второй проход: связываем лишь однозначные вызовы внутри модуля и
         # вызовы явно названного общего модуля. Неоднозначности не выдумываем.
-        @lru_cache(maxsize=100_000)
+        # имена в 1С регистронезависимы, а COLLATE NOCASE в SQLite не понимает кириллицу — ищем по своему словарю
+        by_path: dict[tuple[str, str], list[str]] = {}
+        by_common: dict[tuple[str, str], list[str]] = {}
+        for pid, label, ppath in con.execute("SELECT id,label,path FROM nodes WHERE kind='procedure'"):
+            low = ppath.replace("\\", "/").casefold()
+            by_path.setdefault((low, label.casefold()), []).append(pid)
+            if low.startswith("commonmodules/"):
+                by_common.setdefault((low.split("/")[1], label.casefold()), []).append(pid)
+
+        def one(ids: list[str] | None) -> str | None:
+            return ids[0] if ids and len(ids) == 1 else None
+
         def resolve(path: str, prefix: str, name: str) -> str | None:
             if prefix:
-                rows = con.execute("SELECT id FROM nodes WHERE kind='procedure' AND label=? COLLATE NOCASE AND path LIKE ? LIMIT 2", (name, f"CommonModules/{prefix}/%" )).fetchall()
-            else:
-                rows = con.execute("SELECT id FROM nodes WHERE kind='procedure' AND label=? COLLATE NOCASE AND path=? LIMIT 2", (name, path)).fetchall()
-            return rows[0][0] if len(rows) == 1 else None
+                return one(by_common.get((prefix.casefold(), name.casefold())))
+            return one(by_path.get((path.replace("\\", "/").casefold(), name.casefold())))
+
+        def manager_proc(collection: str, obj: str, name: str) -> str | None:
+            folder = _MANAGERS.get(collection.casefold().replace("ё", "е"))
+            return one(by_path.get((f"{folder}/{obj}/Ext/ManagerModule.bsl".casefold(), name.casefold()))) if folder else None
 
         seen_modules: set[str] = set()
         for p in iter_procs(src, cfg.get("code_dir")):
@@ -282,6 +306,7 @@ def build_graph(cfg: dict, *, source: Path | None = None, target: Path | None = 
                     code = line.split("//", 1)[0]
                     called_names.update(n.casefold() for n in _STR_IDENT.findall(code))
                     called_names.update(name.casefold() for _, name in _CALL.findall(code))
+                    called_names.update(name.casefold() for name in _METHOD.findall(code))
             if _QUERY_WORD.search(body):
                 refs = _query_refs(body, catalog_ids)
                 if refs:
@@ -295,6 +320,12 @@ def build_graph(cfg: dict, *, source: Path | None = None, target: Path | None = 
                 if _DECL.match(code):
                     continue  # строка объявления не считается вызовом самой себя
                 called_names.update(n.casefold() for n in _STR_IDENT.findall(code))
+                called_names.update(n.casefold() for n in _METHOD.findall(code))
+                for collection, obj, name in _MANAGER_CALL.findall(code):
+                    callee = manager_proc(collection, obj, name)
+                    if callee and callee != caller:
+                        con.execute("INSERT OR IGNORE INTO edges VALUES (?,?,?,?,?)", (caller, callee, "calls", path, i))
+                        edges += 1
                 for prefix, name in _CALL.findall(code):
                     called_names.add(name.casefold())
                     callee = resolve(path, prefix, name)
@@ -472,6 +503,36 @@ def _store_cycles(con: sqlite3.Connection) -> None:
                     [(i, path) for i, group in enumerate(components, 1) for path in group])
 
 
+def outdated(cfg: dict) -> str:
+    """
+    Предупреждение, если выгрузка новее индекса или индекс новее графа; "" — всё свежее или сравнить не с чем.
+    Только по датам файлов: правка отдельного модуля без новой выгрузки (ConfigDumpInfo.xml) не видна.
+    """
+    def mtime(path: Path) -> float:
+        try:
+            return path.stat().st_mtime
+        except OSError:
+            return 0.0
+
+    raw = (cfg.get("paths") or {}).get("code_dir") or ""
+    if not raw:
+        return ""
+    dump_dir = Path(raw) if Path(raw).is_absolute() else ROOT / raw
+    dump = max(mtime(dump_dir / n) for n in ("ConfigDumpInfo.xml", "Configuration.xml"))
+    try:
+        chunks = mtime(source_path(cfg))
+    except ValueError:
+        return ""
+    graph = mtime(graph_path(cfg))
+    when = lambda t: time.strftime("%d.%m.%Y %H:%M", time.localtime(t))
+    if dump and chunks and dump > chunks:
+        return (f"Внимание: конфигурация выгружена {when(dump)}, а индекс собран {when(chunks)}. "
+                "Код и связи в ответе могут быть старыми — переиндексируйте («Запуск и проверки» в анализаторе).")
+    if graph and chunks > graph:
+        return f"Внимание: граф связей ({when(graph)}) старше индекса ({when(chunks)}) — нажмите «Перестроить индекс» в анализаторе."
+    return ""
+
+
 def status(cfg: dict) -> dict:
     p = graph_path(cfg)
     if not p.is_file():
@@ -479,7 +540,7 @@ def status(cfg: dict) -> dict:
     with closing(sqlite3.connect(f"file:{p.as_posix()}?mode=ro", uri=True)) as con:
         src = source_path(cfg)
         return {"ok": True, "built": True, "collection": (cfg.get("qdrant") or {}).get("collection_code") or "onec_code",
-                "stale": src.is_file() and src.stat().st_mtime > p.stat().st_mtime,
+                "stale": bool(outdated(cfg)), "stale_note": outdated(cfg),
                 "schema_ok": bool(con.execute("SELECT 1 FROM sqlite_master WHERE name='unused'").fetchone()),
                 "built_at": p.stat().st_mtime,
                 "nodes": con.execute("SELECT count(*) FROM nodes").fetchone()[0],
@@ -856,7 +917,7 @@ def lockchains(cfg: dict, node_id: str, depth: int = 4, limit: int = 40) -> dict
             chains.append({"entry": kind, "path": path, "cut": e in level})
         chains.sort(key=lambda c: (not c["entry"], len(c["path"])))
         return {"ok": True, "chains": chains[:limit], "total": len(chains),
-                "note": "Видны только вызовы, которые удалось однозначно сопоставить (внутри модуля и через общий модуль). Вызовы через менеджеры и объекты сюда не попадают."}
+                "note": "Видны только вызовы, которые удалось однозначно сопоставить (внутри модуля и через общий модуль). Вызовы через переменные объектов (Объект.Метод()) сюда не попадают."}
 
 
 _PLATFORM_ENTRY = {n.casefold() for n in ("ОбработкаПроведения", "ОбработкаУдаленияПроведения", "ПередЗаписью", "ПриЗаписи", "ОбработкаЗаполнения", "ОбработкаПроверкиЗаполнения", "ПередУдалением")}
