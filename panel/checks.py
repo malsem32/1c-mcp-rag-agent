@@ -210,7 +210,14 @@ def onec():
         if code in (401, 403):
             return R(False, f"{h['base_url']} → HTTP {code}", "Неверный логин/пароль 1С")
         if code:
-            return R(True, f"{h['base_url']} отвечает (HTTP {code})")
+            # корень HTTP-сервиса и сам по себе даёт 404 — поэтому проверяем настоящий метод, как это делает агент
+            from backends.http_backend import HttpBackend
+
+            res = HttpBackend(h).test_connection()
+            if res.get("status") == "error":
+                return R(False, f"{h['base_url']}: {res.get('error') or f'HTTP {code}'} — данные базы недоступны",
+                         "Опубликуйте HTTP-сервис из onec_http/ и проверьте адрес в «Подключении к 1С»")
+            return R(True, f"{h['base_url']} отвечает, данные читаются")
         return R(False, f"{h['base_url']}: {ex}", "Проверьте публикацию hs/ai и адрес")
 
 
