@@ -307,9 +307,10 @@ _PROC_END_RE = re.compile(r"(КонецПроцедуры|КонецФункци
 
 def _overlap_len(prev: str, nxt: str) -> int:
     """Длина начала nxt, повторяющего хвост prev (overlap hard-split; может начинаться с середины строки)."""
-    if _PROC_END_RE.search(prev):
+    # только хвост: prev — весь уже склеенный модуль, поиск по нему целиком на каждой части давал десятки секунд
+    tail = prev[-2000:].rstrip()
+    if _PROC_END_RE.search(tail):
         return 0  # стык между процедурами — overlap не бывает
-    tail = prev.rstrip()
     best, pos = 0, nxt.find("\n")
     while 0 < pos <= 600:
         seg = nxt[:pos].strip()
@@ -771,6 +772,11 @@ def _rank_module(
     return sc
 
 
+def code_matches_first(matches: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Модули кода выше карточек метаданных, порядок внутри групп сохраняется."""
+    return sorted(matches, key=lambda m: str(m.get("path") or "").lower().endswith(".xml"))
+
+
 def search_code_qdrant_only(
     query: str,
     *,
@@ -792,9 +798,13 @@ def search_code_qdrant_only(
             "source": "qdrant",
             "hint": st.get("hint"),
         }
+    from vector.search import structure_intents
+
+    # ищут код: карточки метаданных (.xml) не должны стоять выше модулей; берём с запасом и переупорядочиваем
+    code_first = not module_filter and not structure_intents(query)
     vec = search_code_vectors(
         query,
-        limit=max_matches,
+        limit=min(max_matches * 2, 40) if code_first else max_matches,
         module_filter=module_filter or "",
         match_mode=match_mode or "",
         regex=regex,
@@ -812,14 +822,17 @@ def search_code_qdrant_only(
             "hint": vec.get("hint")
             or "python scripts/index_qdrant.py --recreate (Docker: mode=url)",
         }
+    found = vec.get("matches") or []
+    if code_first:
+        found = code_matches_first(found)[:max_matches]
     return {
         "ok": True,
         "source": "qdrant",
         "query": query,
         "module_filter": module_filter or "",
         "match_mode": vec.get("match_mode"),
-        "matches": vec.get("matches") or [],
-        "count": len(vec.get("matches") or []),
+        "matches": found,
+        "count": len(found),
         "collection": vec.get("collection"),
         "lexical_count": vec.get("lexical_count"),
         "semantic_count": vec.get("semantic_count"),

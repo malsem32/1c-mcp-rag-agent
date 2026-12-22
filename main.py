@@ -34,6 +34,7 @@ patch_mcp_double_respond()
 
 import anyio
 from fastmcp import FastMCP
+from fastmcp.exceptions import ToolError
 from fastmcp.tools import Tool
 
 from backends import create_backend
@@ -142,6 +143,14 @@ def _coerce_args(arguments: dict[str, Any], schema: dict[str, Any]) -> dict[str,
     return out
 
 
+def _raise_if_failed(result: Any, reply: Any) -> None:
+    """Неудачный вызов помечаем isError, иначе модель принимает отказ за ответ. Уточняющий вопрос — не ошибка."""
+    if not isinstance(result, dict) or result.get("need_clarification"):
+        return
+    if result.get("ok") is False or ("ok" not in result and result.get("error")):
+        raise ToolError(json.dumps(reply, ensure_ascii=False, default=str))
+
+
 class DispatchTool(Tool):
     """Tool из TOOL_DEFINITIONS → UniversalTools.dispatch (в потоке, не блокирует loop)."""
 
@@ -155,6 +164,7 @@ class DispatchTool(Tool):
             result = {**result, "ignored_params": unknown, "accepted_params": sorted(known)}
         if not isinstance(result, (dict, list, str)):
             result = {"result": result}
+        _raise_if_failed(result, result)
         return self.convert_result(result)
 
 
@@ -202,7 +212,7 @@ async def ask_1c(request: str) -> dict:
         result = await anyio.to_thread.run_sync(tools.dispatch, tool, args)
         from tools.tool_umbrella import HIDDEN_ALIAS
 
-        return {
+        reply = {
             "routed": True,
             "tool": HIDDEN_ALIAS.get(str(tool), tool),
             "args": args,
@@ -210,6 +220,8 @@ async def ask_1c(request: str) -> dict:
             "result": result,
             "prefer": "Ответь пользователю по result. Если result.need_clarification — задай вопрос с options.",
         }
+        _raise_if_failed(result, reply)
+        return reply
     hints = {k: v for k, v in compute_hints(request or "").items() if v}
     route = str(d.get("route") or "")
     suggested = list(_ROUTE_TOOLS.get(route, []))

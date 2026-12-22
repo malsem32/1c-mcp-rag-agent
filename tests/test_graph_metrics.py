@@ -318,3 +318,20 @@ def test_analyzer_access_helpers():
     basic = "Basic " + base64.b64encode("x:секрет".encode()).decode()
     assert _auth_ok(basic, "секрет") and _auth_ok("Bearer abc", "abc")
     assert not _auth_ok("Bearer abd", "abc") and not _auth_ok("", "abc") and not _auth_ok("Basic ???", "abc")
+
+
+def test_search_order_overlap_and_tool_errors():
+    from fastmcp.exceptions import ToolError
+
+    from main import _raise_if_failed
+    from vector.catalog import _overlap_len, code_matches_first
+
+    got = [m["path"] for m in code_matches_first([{"path": "Subsystems/П.xml"}, {"path": "A/Module.bsl"}, {"path": "B/Module.bsl"}])]
+    assert got == ["A/Module.bsl", "B/Module.bsl", "Subsystems/П.xml"]
+    tail = "\tЗначениеПеременной = Истина;"
+    assert _overlap_len("x\n" * 5000 + tail, tail + "\n\tДальше();") == len(tail)
+    for bad in ({"ok": False, "error": "x"}, {"error": "x"}):
+        with pytest.raises(ToolError):
+            _raise_if_failed(bad, bad)
+    for fine in ({"ok": True}, {"ok": False, "need_clarification": True, "error": "что именно?"}, {"matches": []}):
+        _raise_if_failed(fine, fine)
