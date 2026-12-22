@@ -213,7 +213,13 @@ def onec():
             # корень HTTP-сервиса и сам по себе даёт 404 — поэтому проверяем настоящий метод, как это делает агент
             from backends.http_backend import HttpBackend
 
-            res = HttpBackend(h).test_connection()
+            back = HttpBackend(h)
+            res = back.test_connection()
+            if res.get("status") == "error" and not back.execute_query("ВЫБРАТЬ 1 КАК Х", limit=1).get("error"):
+                out = R(True, f"{h['base_url']}: запросы работают, но методы info/list не отвечают ({res.get('error')})",
+                        "Добавьте в HTTP-сервисе 1С шаблоны URL для list, object, search — см. onec_http/Module.bsl")
+                out["warn"] = True
+                return out
             if res.get("status") == "error":
                 return R(False, f"{h['base_url']}: {res.get('error') or f'HTTP {code}'} — данные базы недоступны",
                          "Опубликуйте HTTP-сервис из onec_http/ и проверьте адрес в «Подключении к 1С»")
